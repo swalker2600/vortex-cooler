@@ -87,10 +87,25 @@ Every part except `assembly` and `layout` renders in its print orientation: thre
 |---|---|
 | ![Plug](images/peltier-plug.png) | ![Plug pressing face](images/peltier-plug-face.png) |
 
-## 200 mm water block holder
+## 200 mm water block clamp
 
-[`scad/200mmWaterBlock.scad`](scad/200mmWaterBlock.scad) holds a 40 × 200 mm water block. The block drops into a pocket that is 1 mm deeper than the block, which leaves an air gap between the hot and cold plates. The hose ports come out through two slots in one end wall. Peltiers sit on the block, and three heat sinks screw down over them into M3 tapping holes on the top face. Five shallow pockets under the block add insulation. It prints bottom down, without supports.
+[`scad/200mmWaterBlock.scad`](scad/200mmWaterBlock.scad) clamps a row of Peltiers between two 40 × 200 mm water blocks. Each block sits in its own printed holder. Each pocket is 1 mm deeper than its block, so the two holder faces stay 1.4 mm apart and leave an air gap between the hot and cold sides. The hose ports come out through slots in one end wall.
 
-| Holder | Hose-port end |
+M3 screws go down through 3.5 mm clearance holes in the top holder and self-tap into 2.8 mm holes in the bottom holder. Under each bottom hole is a hex pocket for an M3 nut, as a fallback if a thread strips. For self-tapping, use M3 × 40 screws. To reach the nut, use M3 × 45.
+
+| `part` | What it renders |
 |---|---|
-| ![200 mm water block holder](images/waterblock-200mm.png) | ![Hose-port slots](images/waterblock-200mm-ports.png) |
+| `assembly` | The clamped stack. Set `explode` to pull it apart and show the blocks and Peltiers. |
+| `top` | Top holder, with 3.5 mm clearance holes |
+| `bottom` | Bottom holder, with 2.8 mm tapping holes and nut pockets |
+| `both` | Both holders side by side |
+
+Print both holders with the pocket up. The only overhang is the small bridge over each nut pocket.
+
+| Assembly | Exploded |
+|---|---|
+| ![Clamp assembly](images/waterblock-200mm-assembly.png) | ![Exploded clamp](images/waterblock-200mm-exploded.png) |
+
+| Hose-port end | Both holders | Nut pockets under the bottom holder |
+|---|---|---|
+| ![Hose-port slots](images/waterblock-200mm-ports.png) | ![Both holders](images/waterblock-200mm-parts.png) | ![Nut pockets](images/waterblock-200mm-nut-pockets.png) |
