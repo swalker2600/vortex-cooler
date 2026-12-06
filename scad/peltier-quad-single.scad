@@ -21,16 +21,26 @@ include <BOSL2/std.scad>
 include <BOSL2/threading.scad>
 
 /* [Part] */
-part = "plug"; // [assembly, layout, frame_bottom, frame_top, plug]
+part = "frame_bottom"; // [assembly, layout, frame_bottom, frame_top, plug]
 
 /* [Layout] */
 num_cols    = 4;
 num_rows    = 1;
 cooler_size = 41;          // pocket for the 40 mm water block
-ws          = 0.4 * 24;    // border between pockets (24 lines of 0.4 mm)
+
+// double ws for better insulation around cooler & waterblock
+ws          = 9.6;    // border between pockets (24 lines of 0.4 mm)
+
+/*
+    the peliter is actually 3.4mm, but we want an air gap between the plates as one
+    is hot side and the other is cold side.  I think this is one of the reasons why
+    my 200mm waterblock assembly performed better.
+ */
+ 
+pThickness = 1;  // peliter is 3.4mm, but we are forcing a gap here
 
 /* [Plates] */
-block_h    = 12 + 3.4/2;   // water-block plate: block + half of the 3.4 mm Peltier
+block_h    = 11 + pThickness;   // water-block plate: block + half of the 3.4 mm Peltier
 thread_h   = 10;           // threaded plate
 screw_d    = 3.2;          // M3 through holes on the pocket corners
 nut_d      = 5.6;          // M3 nut, across flats (bottom frame)
@@ -114,8 +124,8 @@ module water_block_plate() {
                 translate([0, cooler_size/2, 0])
                     span(barb_pitch)
                         cube([barb_w, cooler_size, barb_h], center = true);
-
-                rotate([90, 0, 0]) cylinder(h = 99, d = wire_d, center = true);
+                translate([0, 0, block_h/2])
+                   rotate([0, 90, 90]) holes(depth=40-wire_d,size=wire_d);
             }
         }
 }
@@ -170,7 +180,7 @@ module plug() {
                     holes(width = thread_d - 18, height = 6, size = 10, taper = -5, center = false);
         }
         plug_slots(top = 3, bot = 1.5, gap = 2.5, h = plug_h + 0.1);
-        sphere(d = 4.5);
+        sphere(d = 5);
     }
 }
 
