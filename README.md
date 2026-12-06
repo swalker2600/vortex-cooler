@@ -61,3 +61,28 @@ The inlet boss on the tank top ring has a 45° ramp, so it also prints upside do
 | Lid | Tank | Stand |
 |---|---|---|
 | ![Lid parts](images/parts-lid.png) | ![Tank parts](images/parts-tank.png) | ![Stand parts](images/parts-stand.png) |
+
+## Peltier frame
+
+[`scad/peltier-quad-single.scad`](scad/peltier-quad-single.scad) is a frame that holds a row of Peltier modules. Each module is sandwiched between two 40 mm water blocks, or between a water block and a copper plate or heat sink. Each half of the frame is a threaded plate with a water-block plate on top. A threaded plug screws into each 40 mm hole and presses that stack together. M3 screws through the pocket corners hold the two halves together. The bottom half has hex nut pockets and the top half has round screw-head pockets.
+
+![Peltier frame assembly](images/peltier-assembly.png)
+
+| `part` | What it renders |
+|---|---|
+| `assembly` | Both halves closed, with the plugs in place |
+| `layout` | All three parts side by side |
+| `frame_bottom` | Bottom half, with hex nut pockets |
+| `frame_top` | Top half, with round screw-head pockets |
+| `plug` | One compression plug. Print one per Peltier per side. |
+
+`num_cols` and `num_rows` set the grid size. The default is 4 × 1.
+Every part except `assembly` and `layout` renders in its print orientation: threaded plate down for the frames, and thread down for the plug.
+
+| Frame bottom | Frame bottom, underside | Frame top, underside |
+|---|---|---|
+| ![Frame bottom](images/peltier-frame-bottom.png) | ![Frame bottom underside](images/peltier-frame-bottom-underside.png) | ![Frame top underside](images/peltier-frame-top-underside.png) |
+
+| Plug | Plug, pressing face |
+|---|---|
+| ![Plug](images/peltier-plug.png) | ![Plug pressing face](images/peltier-plug-face.png) |
