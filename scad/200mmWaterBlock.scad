@@ -1,94 +1,86 @@
-// ---- Inlined from ebox-ears-lid.scad (only the parts this file uses) ----
+// =============================================================================
+// Holder for a 40 x 200 mm water block
+//
+// The block drops into a pocket from the top, with its hose ports coming out
+// through slots in one end wall. Peltiers sit on the block, and heat sinks
+// screw down over them into M3 tapping holes on the top face (three sets,
+// one per heat sink). Shallow pockets under the block leave an air gap
+// for insulation.
+//
+// Prints as rendered, bottom on the bed, with no supports.
+// =============================================================================
 
-$fa = 1;
+/* [Water block] */
+wb_width        = 41;    // pocket, block + clearance
+wb_length       = 201;
+wb_thickness    = 11;
+wb_port_spacing = 27;    // hose ports, centre to centre
+wb_port_d       = 13;
 
-$fs = ($preview) ? 1 : 0.1;
+/* [Holder] */
+width      = 105;
+ws         = 9.6;        // wall under and around the block
+end_extra  = 10;         // extra length, split between the two ends
+p_gap      = 1;          // pocket depth above the block: forces an air gap
+                         // between the hot and cold plates
 
-module holes( width=0.0001, depth=0.0001, height=100, size=3.5, countersunk = 0,spin=0,rotatehole=0,fn=60,taper=false,center=true)
-{
-	rotate([0,0,spin])
-			for(x=[-width/2:width:width/2])
-				for(y=[-depth/2:depth:depth/2])
-					translate([x,y,0])
-					{
-						if(! taper)
-							rotate([0,0,rotatehole])
-								cylinder(h=height,d=size,center=center,$fn=fn);	
-						else
-							rotate([0,0,rotatehole])
-								cylinder(h=height,d2=size,d1=size-taper,center=center,$fn=fn);	
-						
-						//	translate([0,0,-height/2])
+/* [Heat sink mounting] */
+hs_width     = 89.5;     // heat sink width; holes sit 1.5 mm outside it
+hs_pitch     = 73;       // three heat sinks along the block
+hs_hole_rows = [-25, 0, 25];
+tap_d        = 2.8;      // M3 tapping hole
 
-						if(countersunk > 0 && taper) 
-							translate([0,0,-height/2])
-						//		rotate([0,0,spin])
-									cylinder(h=countersunk/2,d2=size,d1=size+countersunk,center=center,$fn=fn);	
-						
-						if(countersunk > 0 && !taper) 
-						{
-							translate([0,0,height/2])
-							//	rotate([0,0,spin])
-									cylinder(h=countersunk,d=size+countersunk,center=center,$fn=fn);	
-							translate([0,0,-height/2])
-							//	rotate([0,0,spin])
-									cylinder(h=countersunk,d=size+countersunk,center=center,$fn=fn);	
-						}
-					}
-}
+/* [Air gap under the block] */
+air_pockets = 5;
+air_size    = 35;
+air_depth   = 2;
 
+/* [Hidden] */
 $fn = 64;
 
-// ---- End of inlined helpers ----
+pocket_h = wb_thickness + p_gap;
+length   = wb_length + 2*ws + end_extra;
 
-width=105;
+// Bottom on the bed; the pocket floor is at z = ws.
+translate([0, 0, ws]) {
+    holder();
+    %water_block();
+}
 
-wbWidth = 41;
-wbLength = 201;
-wbThickness = 11;
-wbPortSpacing = 27;
-wbPortDia = 13;
-ws = 9.6;
-pThickness = 1;
+// Built around the pocket floor at z = 0.
+module holder() {
+    difference() {
+        // body: ws below the pocket floor, top face flush with the pocket
+        translate([0, 0, (pocket_h - ws)/2])
+            cube([width, length, pocket_h + ws], center = true);
 
-hsWidth=89.5;
+        // pocket for the block, open at the top
+        translate([0, 0, pocket_h/2])
+            cube([wb_width, wb_length, pocket_h + 0.001], center = true);
 
-th = wbThickness+pThickness;
+        // hose-port slots through the +Y end wall: centred on the block's
+        // mid-thickness and running up out of the top face
+        translate([0, wb_length/2 + ws/2, wb_thickness/2])
+            for (x = [-1, 1] * wb_port_spacing/2)
+                translate([x, 0, 0])
+                    hull()
+                        for (z = [0, wb_thickness])
+                            translate([0, 0, z]) rotate([90, 0, 0])
+                                cylinder(h = ws + 10.001, d = wb_port_d, center = true, $fn = 60);
 
-difference() {        
-    translate([0,0,pThickness/2-ws/2])
-    cube([width,wbLength+ws*2+10,th+ws],center=true); 
- 
- 
-    translate([0,0,pThickness/2])    
-        cube([wbWidth,wbLength,wbThickness+pThickness+0.001],center=true);
+        // M3 tapping holes for the heat sinks
+        for (i = [-1 : 1], y = hs_hole_rows, x = [-1, 1])
+            translate([x * (hs_width + 3)/2, i * hs_pitch + y, 0])
+                cylinder(h = 100, d = tap_d, center = true, $fn = 60);
 
-    
-    for(z=[0:0.1:wbThickness])
-    translate([0,wbLength/2+ws/2,z])
-    rotate([90,90,0])
-        holes(depth=wbPortSpacing,size=wbPortDia,height=ws+10.001);
-
-    if(1)
-    for(y=[-1:1])
-        translate([0,y*73,th/2+0.5]) {
-            translate([0,0,0])
-                holes(width=hsWidth+3,depth=50,size=2.8);            
-            holes(width=hsWidth+3,size=2.8);
-            //%fan();
+        // air pockets under the block
+        for (i = [0 : air_pockets - 1])
+            translate([0, (i - (air_pockets - 1)/2) * wb_length / air_pockets, (0.01 - air_depth)/2])
+                cube([air_size, air_size, air_depth + 0.01], center = true);
     }
-    
-    // air gap on bottom
-    for(y=[-2:2])
-        translate([0,y*wbLength/5,0])
-            cube([35,35,wbThickness+4],center=true);
 }
-    
-module fan() {
-{
-    translate([0,0,5/2])
-        cube([hsWidth,69,5],center=true);
-    translate([64/2-90/2+5,0,61/2])
-        cube([64,66,61],center=true);
-        }
-}
+
+// Ghost of the block in its pocket.
+module water_block()
+    translate([0, 0, wb_thickness/2])
+        cube([wb_width - 1, wb_length - 1, wb_thickness], center = true);

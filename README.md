@@ -86,3 +86,11 @@ Every part except `assembly` and `layout` renders in its print orientation: thre
 | Plug | Plug, pressing face |
 |---|---|
 | ![Plug](images/peltier-plug.png) | ![Plug pressing face](images/peltier-plug-face.png) |
+
+## 200 mm water block holder
+
+[`scad/200mmWaterBlock.scad`](scad/200mmWaterBlock.scad) holds a 40 × 200 mm water block. The block drops into a pocket that is 1 mm deeper than the block, which leaves an air gap between the hot and cold plates. The hose ports come out through two slots in one end wall. Peltiers sit on the block, and three heat sinks screw down over them into M3 tapping holes on the top face. Five shallow pockets under the block add insulation. It prints bottom down, without supports.
+
+| Holder | Hose-port end |
+|---|---|
+| ![200 mm water block holder](images/waterblock-200mm.png) | ![Hose-port slots](images/waterblock-200mm-ports.png) |
