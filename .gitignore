@@ -1,0 +1,10 @@
+# Arduino build output
+build/
+
+# Editor backups and IDE state
+*~
+.theia/
+*.marks
+
+# Local credentials
+secrets.h
