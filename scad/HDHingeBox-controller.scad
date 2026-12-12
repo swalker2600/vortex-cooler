@@ -6,14 +6,11 @@
 	ln -s ~/github/HDHingeBox ~/.local/share/OpenSCAD/libraries/HDHingeBox
 */
 
-// helper variables used by other settings go above the include
-span = 70;   // layout helper used to keep entries in sync
-
 include <HDHingeBox/HDHingeBox.scad>   // must come before the settings
 
 $fa = 1;
 $fs = ($preview) ? 1 : 0.1;
-$fn = 30;
+$fn = 60;
 
 // ===============================================================
 // display / build options
@@ -32,8 +29,8 @@ showButtons   = true;   // include the print-in-place button caps
 hinges          = true;
 magHoles        = true;   // magnet closers (false = screw-down lid)
 screwHoles      = false;
-supports        = true;   // full height corner supports
-taperedSupports = false;  // tapered corner supports (less material)
+supports        = false;   // full height corner supports
+taperedSupports = true;  // tapered corner supports (less material)
 lipHeight       = 0;      // rain tight lip/seal around top edges
 rims            = false;  // stiffening rim around the open end of each half
 basePlate       = false;  // put all base/bottom addons onto a 1mm drop-in plate
@@ -42,10 +39,10 @@ basePlate       = false;  // put all base/bottom addons onto a 1mm drop-in plate
 // box dimensions (inside, mm)
 // ===============================================================
 
-angle      = 20;    // lid slope in degrees
+angle      = 15;    // lid slope in degrees
 width      = 120;
 depth      = 90;
-topHeight  = 45;
+topHeight  = 40;
 baseHeight = 27;
 
 ws              = 4.8;  // wall size
@@ -96,7 +93,8 @@ cutouts = [
 	[disable,"base",sLeft,  0,ws,0,"cube",[2,baseHeight,10]],
 
 	// usb to mcu
-	[enable,"top",sRight,depth/2-20,-topHeight/2+topThickness+3,0,"cube",[12,7,10]],
+	[disable,"top",sRight,depth/2-20,-topHeight/2+topThickness+3,0,"cube",[25,7,10]],
+	[enable,"top",sRight,depth/2-12.5,-topHeight/2+topThickness+3,0,"cube",[12,7,10]],
 
 	// 80mm fan hole + mounts
 	[disable,"top",sTop,0,0,0,"holes",[4.5,fanHoleSpacing(80),fanHoleSpacing(80)]],
@@ -145,10 +143,6 @@ addons = [
 	// extra stiffening rims can go anywhere
 	[disable,"base",sBottom,0,0,0,"rim",[2,baseHeight]],
 	[disable,"top", sBottom,0,0,0,"rim",[2,topHeight]],
-
-	// button pref-board standoffs
-	[disable,"top",sTop,-span/2,-15,0,"standoffs",[2,2.8,44.5,32]],
-	[disable,"top",sTop, span/2,-15,0,"standoffs",[2,2.8,44.5,32]],
 
 	[disable,"base",sBottom,0,-20,90,"pushcage",["esp32-s3"]],
 	[disable,"base",sBottom,0,depth/2-30,0,"pushcage",["mini560-3.3"]],

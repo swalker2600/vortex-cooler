@@ -109,3 +109,7 @@ Print both holders with the pocket up. The only overhang is the small bridge ove
 | Hose-port end | Both holders | Nut pockets under the bottom holder |
 |---|---|---|
 | ![Hose-port slots](images/waterblock-200mm-ports.png) | ![Both holders](images/waterblock-200mm-parts.png) | ![Nut pockets](images/waterblock-200mm-nut-pockets.png) |
+
+## Thermistor reader
+
+The 8-channel thermistor monitor (ADS1256 and Wemos D1 mini) has moved to its own repository, [thermistor-reader](https://github.com/swalker2600/thermistor-reader).
