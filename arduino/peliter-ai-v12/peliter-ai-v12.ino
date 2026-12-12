@@ -29,8 +29,7 @@ see the bottom of this file for design notes
 // wifi / networking code.
 
 #include "driver/ledc.h"
-#include "esp_adc/adc_cali.h"
-#include "esp_adc/adc_cali_scheme.h"
+#include <HTTPClient.h>
 #include <PNGenc.h>
 #include <Preferences.h>
 #include <algorithm>
@@ -97,7 +96,10 @@ thankfully I had an R2 board.  Sometimes it better to be lucky than good.
 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 38=>43, 39, 40,
 41, 42, 43, 47, 48
 */
-const int COOLER_PIN[4] = { 21, 13, 47, 48 };
+// number of peltier coolers (mosfet switch channels). Everything that is per
+// cooler is sized from this, so add/remove pins in COOLER_PIN to match.
+const int NUM_COOLERS = 1;
+const int COOLER_PIN[NUM_COOLERS] = { 13 }; // 21, 13, 47, 48 };
 
 // I used two displays, one for the gem menu GUI (sh1106) and one for
 // the graphs (color TFT ST7789)
@@ -131,12 +133,19 @@ const int COOLER_PIN[4] = { 21, 13, 47, 48 };
 #define CONFIRM_BUTTON 18
 
 // ==================================================
-// ADC inputs
+// Temperature channels
 // ==================================================
+//
+// R0-R7 are the eight channels of the thermistor-reader board, read over
+// Wi-Fi, see "Remote temperatures" below. What each one measures:
 
-const uint8_t adcPins[] = { 1, 2, 4, 5, 6, 7, 10, 14, 16, 17 };
+const int numChannels = 8;
 
-const int numChannels = sizeof( adcPins ) / sizeof( uint8_t );
+const int CH_TOWER = 0; // R0 cold tower, the control/PID input
+const int CH_COLD = 5;  // R5 cold side of all four coolers (replaces C1-C4)
+const int CH_HOT = 6;   // R6 hot side of all four coolers (replaces H1-H4)
+const int CH_TANK = 7;  // R7 hot tank
+// R1-R4 are shown and graphed but not used by the control or safety code
 const int maxScale = 10;
 
 // main handles into graph data
@@ -191,24 +200,23 @@ U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2( U8G2_R0, U8X8_PIN_NONE );
 GEM_u8g2 menu( u8g2 );
 
 SelectOptionInt channelOptions[] = {
-    { "All", -1 }, { "C1", 0 }, { "C2", 1 }, { "C3", 2 }, { "C4", 3 }, { "H1", 4 }, { "H2", 5 }, { "H3", 6 }, { "H4", 7 }, { "CT", 8 }, { "HT", 9 },
+    { "All", -1 }, { "CT", 0 }, { "HT", 1 }, { "R2", 2 }, { "R3", 3 }, { "R4", 4 }, { "R5", 5 }, { "R6", 6 }, { "R7", 7 },
 };
 
 SelectOptionInt engineOptions[] = {
     { "Custom", 0 }, { "BangBang", 1 }, { "PID", 2 }, { "PWM Test", 3 }, { "Static", 4 },
 };
 
-// stores the current ADC readings after over-sampling and averaging
-volatile float adcValues[numChannels];
+// current temperature of each channel in degrees C, NAN if missing or stale
+volatile float tempC[numChannels] = { NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN };
 
-// once adcValues has valid temperature reading this will be true
-// used by Setup() to known when other tasks can be started that
-// depend on valid temperature data.
+// set once every channel has had a reading. Used by setup() to know when
+// the tasks that depend on temperature data can be started.
 
-bool ADCReady = false;
+volatile bool tempsReady = false;
 
 // the softwarePWM keeps these set to the currrent gpio pin state
-volatile bool powerSetting[4] = { 0, 0, 0, 0 };
+volatile bool powerSetting[NUM_COOLERS] = {};
 
 /***************************/
 /* menu editable variables */
@@ -218,9 +226,6 @@ float setPointT = -1.4; // desired beverage temp
 float setPointM = -5.0; // freezing point of system coolant (water or ethonol/water mixture)
 float waterMark = 0.1;  // dead band control on bang bang
 bool autoZoom = true;   // show the longest term graph that is complete
-
-int overSampling = 128; // will add this number of new adc reading into the ring buffer on each call
-int windowLength = 8;   // size of adc ring buffer
 
 // channel -1 == all channels / used by graph
 int curChannel = -1;
@@ -232,7 +237,7 @@ bool enableGraph = true; // TFT will show graph if true and text status if false
 bool graphAll = true;    // When enableGraph is true determins if 10 mini graphs are shown or 1 big graph (false)
 
 // if true, that mosfet channel is turned off
-bool disableChan1, disableChan2, disableChan3, disableChan4;
+bool disableChan[NUM_COOLERS] = {};
 
 // Starting values are replaced when auto-tuning completes.
 // These are just defaults, changes in the GEM menu system will overwrite these
@@ -292,354 +297,143 @@ const uint16_t COLOR_ORANGE = 0xFD20;
 const uint16_t COLOR_PURPLE = 0x8010;
 
 // ==================================================
-// ADC functions
+// Remote temperatures (thermistor-reader)
 // ==================================================
+//
+// The temperatures come from one or more thermistor-reader boards on the
+// network (https://github.com/swalker2600/thermistor-reader). Each board reads
+// 8 NTC thermistors with an ADS1256, does its own oversampling and converts to
+// degrees C, and serves the result as JSON at http://<reader>/api/temps.
+// remoteTempTask() polls every reader once a second and fills tempC[].
+//
+// A channel whose reading is missing, open, shorted or older than
+// TEMP_STALE_MS becomes NAN. safetyCheck() treats NAN as a fault and turns the
+// coolers off, so losing a reader or the Wi-Fi fails safe.
 
-void configureAdcs() {
-    analogReadResolution( 12 );
+// Readers, by IP address. Index into this list in SENSOR_MAP below.
+const char *READER_HOSTS[] = { "192.168.8.50" };
+const int numReaders = sizeof( READER_HOSTS ) / sizeof( READER_HOSTS[0] );
 
-    // This does work
-    analogSetAttenuation( ADC_11db );
+// Where each controller channel comes from: { reader index, reader channel 0-7 }.
+// Use { -1, 0 } for a channel with no sensor.
+struct TempSource {
+    int8_t reader;
+    int8_t channel;
+};
 
-    for( uint8_t i = 0; i < numChannels; i++ ) {
-        pinMode( adcPins[i], INPUT );
+const TempSource SENSOR_MAP[numChannels] = {
+    { 0, 0 }, { 0, 1 }, { 0, 2 }, { 0, 3 }, // R0-R3
+    { 0, 4 }, { 0, 5 }, { 0, 6 }, { 0, 7 }, // R4-R7
+};
 
-        /*
-         * Use ADC_11db with older Arduino-ESP32 cores.
-         *
-         * If this name is undefined, use:
-         *
-         * analogSetPinAttenuation(
-         *   adcPins[i],
-         *   ADC_ATTEN_DB_11
-         * );
-         */
+// A reading older than this is treated as missing
+const uint32_t TEMP_STALE_MS = 5000;
 
-        // This doesn't work
-        // analogSetPinAttenuation(adcPins[i], ADC_6db);
+// HTTP connect and read timeout per reader. A slow answer just stretches that
+// poll; readings stay valid for TEMP_STALE_MS.
+const uint16_t READER_TIMEOUT_MS = 2000;
 
-        // fill buffer with valid data before we start
-        int adcRingBufferSize = windowLength * overSampling;
-        float average = readStableMilliVolts( adcPins[i], adcRingBufferSize, overSampling );   
-        
-        adcValues[i] = average;
+// time in millis() of each channel's last good reading, 0 = never
+uint32_t tempUpdatedMs[numChannels] = {};
 
-        rbufCycle( rbg[i], average );
+// last good reading of each channel, used to keep the graphs continuous
+float lastGoodTempC[numChannels];
 
-    }
-}
+// per-reader status for logging
+uint32_t readerFailCount[numReaders] = {};
 
-uint16_t avgAnalogReadMilliVolts( uint8_t channel, uint16_t count ) {
-    uint32_t sum = 0;
-    uint16_t value;
-    double fValue;
+// Fetch one reader's /api/temps and copy its channels into tempC[].
+// Returns false if the reader could not be reached or parsed.
+bool pollReader( int reader ) {
+    WiFiClient client;
+    HTTPClient http;
+    const uint32_t t0 = millis();
+    // log the first few failures in a row, then every 30th
+    const bool logIt = readerFailCount[reader] < 3 || readerFailCount[reader] % 30 == 0;
 
-    for( uint16_t i = 0; i < count; i++ )
-        // fValue = ewma(filter[channel],(double)
-        // analogReadMilliVolts(adcPins[channel]) ); sum += analogRead(pin);
-        sum += analogReadMilliVolts( adcPins[channel] );
+    String url = String( "http://" ) + READER_HOSTS[reader] + "/api/temps";
 
-    value = sum / count;
+    http.setConnectTimeout( READER_TIMEOUT_MS );
+    http.setTimeout( READER_TIMEOUT_MS );
+    http.setReuse( false ); // one request per connection, the reader closes anyway
 
-    // fValue = ewma(filter[channel],(float)value);
-    //  if(channel == 9)
-    //  rlog.printf("avg: %d\n",value);
-
-    return ( value );
-}
-
-float temperatureStdDev( const float readings[], size_t count ) {
-    if( count < 2 ) {
-        return NAN;
-    }
-
-    // Welford's method
-    float mean = 0.0f;
-    float sumSquaredDifferences = 0.0f;
-
-    for( size_t i = 0; i < count; i++ ) {
-        float delta = readings[i] - mean;
-        mean += delta / ( i + 1 );
-        float deltaAfterUpdate = readings[i] - mean;
-        sumSquaredDifferences += delta * deltaAfterUpdate;
+    if( !http.begin( client, url ) ) {
+        if( logIt )
+            rlog.printf( "reader %s: bad URL %s\n", READER_HOSTS[reader], url.c_str() );
+        return false;
     }
 
-    return sqrtf( sumSquaredDifferences / ( count - 1 ) );
-}
-
-/*
-Use these to fine-tune the NTC temperature sensors.
-0.1C ~= 3mV
-
-Using a spare esp32-s3 I bench tested to see if adc 1&2 returned the
-same by connecting a 1V wire to pin 7 & 15 and comparing the return
-values from analogReadMilliVolts().  I chose those pin numbers because
-they are side by side on my dev board and each is on a different adc.
-
-pin 10 or less are on adc1
-pin 11-20 are on adc2
-
-adc2 read about 15 mv higher than adc1 on my test setup.  My actual
-machine appears to be about 30mv different based on the numbers, but
-since it's sealed up and I can't get a meter to anything anymore I
-can't be really sure.
-
-I am sure about the bench tested board.
-
-I have four options, fudge the ADC1 numbers up, fudge the ADC2 numbers
-down, ignore it, use the balanceCorrection() function to generate a
-custom fudge table for everything but the last two channels.
-*/
-
-const float adcFudge = 30;
-
-// float adcCorrection[numChannels] = {adcFudge, adcFudge, adcFudge, adcFudge, adcFudge, adcFudge, adcFudge, 0, 0, 0}; // First seven are on ADC1
-// float adcCorrection[numChannels] = {0, 0, 0, 0, 0, 0, 0, -adcFudge, -adcFudge, -adcFudge}; // Last three are on ADC2
-
-// I'm going with nothing at the moment
-float adcCorrection[numChannels] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-
-/*
-I feel like the NWS/NOAA processing global warming data.  If the real data doesn't match our
-prediction model, fudge it so it does...  If people notice the bad data, hide it in a mountain
-of bad data...
-*/
-
-void balanceCorrection() {
-    int i;
-    float avg, sum;
-    int16_t delta[numChannels] = {};
-
-    avg = sum = 0;
-
-    for( i = 0; i < 4; i++ )
-        sum += adcValues[i] - adcCorrection[i];
-
-    avg = sum / 4;
-
-    for( i = 0; i < 4; i++ )
-        delta[i] = avg - ( adcValues[i] - adcCorrection[i] );
-
-    avg = sum = 0;
-
-    for( i = 4; i < 8; i++ )
-        sum += adcValues[i] - adcCorrection[i];
-
-    avg = sum / 4;
-
-    for( i = 4; i < 8; i++ )
-        delta[i] = avg - ( adcValues[i] - adcCorrection[i] );
-
-    rlog.printf( "int16_t adcCorrection[numChannels] = {%d, %d, %d, %d, %d, %d, %d, %d, 0, 0};\n", delta[0], delta[1], delta[2], delta[3], delta[4], delta[5],
-                 delta[6], delta[7] );
-
-    bool nwsIt = true;
-
-    // If a sensor is more than 35mV off, we have a real problem so don't nwsIt
-    for( i = 0; i < 8; i++ )
-        if( abs( delta[i] ) > 35 )
-            nwsIt = false;
-
-    if( nwsIt )
-        for( i = 0; i < 8; i++ )
-            adcCorrection[i] = delta[i];
-}
-
-int smoothie( int val, int oldVal, int factor ) {
-    int delta = val - oldVal;
-    return ( val + ( val - oldVal ) / factor );
-}
-
-#define NTC_INVALID_MILLIVOLTS INT16_MIN
-const float VCC_MV = 3300.0f;
-const float R_FIXED = 10440.0f;
-const float R0 = 10000.0f;
-const float BETA = 3950.0f;
-const float T0_K = 298.15f; // 25 °C in Kelvin
-
-// reverse of ntcTemperatureC - it returns the milliVolts of a temperature
-
-float ntcMilliVolts( float temperatureC ) {
-    float temperatureK;
-    float ntcResistance;
-    float millivolts;
-
-    temperatureK = temperatureC + 273.15f;
-
-    /* Reject NaN, infinity, and temperatures at or below absolute zero. */
-    if( !isfinite( temperatureC ) || temperatureK <= 0.0f ) {
-        rlog.printf( "ntcMilliVolts: invalid temperature: %f\n", temperatureC );
-        return NTC_INVALID_MILLIVOLTS;
+    int code = http.GET();
+    if( code != HTTP_CODE_OK ) {
+        if( logIt )
+            rlog.printf( "reader %s: GET failed after %lums: %d %s (my IP %s, gw %s, RSSI %d)\n",
+                         READER_HOSTS[reader], (unsigned long)( millis() - t0 ), code,
+                         code < 0 ? HTTPClient::errorToString( code ).c_str() : "HTTP status",
+                         WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str(),
+                         WiFi.RSSI() );
+        http.end();
+        return false;
     }
 
-    /*
-     * Inverse Beta equation:
-     *
-     * R_NTC = R0 * exp(BETA * (1/T - 1/T0))
-     */
-    ntcResistance = R0 * expf( BETA * ( ( 1.0f / temperatureK ) - ( 1.0f / T0_K ) ) );
+    // read the whole body first, so a short read shows up as a size problem
+    String body = http.getString();
+    http.end();
 
-    /*
-     * Circuit:
-     *
-     * VCC -> NTC -> ADC junction -> fixed resistor -> GND
-     */
-    millivolts = VCC_MV * R_FIXED / ( R_FIXED + ntcResistance );
+    // only keep the fields we use
+    StaticJsonDocument<256> filter;
+    filter["channels"][0]["ch"] = true;
+    filter["channels"][0]["temp_c"] = true;
+    filter["channels"][0]["status"] = true;
+    filter["channels"][0]["age_ms"] = true;
 
-    /* Round to the nearest whole millivolt. */
-    // millivolts = roundf( millivolts );
+    StaticJsonDocument<1536> doc;
+    DeserializationError err = deserializeJson( doc, body, DeserializationOption::Filter( filter ) );
 
-    /* Clamp to the valid int16_t millivolt range. */
-    if( millivolts < 0.0f ) {
-        millivolts = 0.0f;
+    if( err ) {
+        if( logIt )
+            rlog.printf( "reader %s: bad JSON after %lums (%u bytes): %s\n", READER_HOSTS[reader],
+                         (unsigned long)( millis() - t0 ), body.length(), err.c_str() );
+        return false;
     }
 
-    return ( millivolts );
-}
-
-float ntcTemperatureC( float millivolts ) {
-
-    // Avoid division by zero and invalid resistance values
-    if( millivolts == 0 || millivolts >= VCC_MV ) {
-        rlog.printf( "ntcTemperatureC called with invalid value: %f\n", millivolts );
-        abort();
-        return NAN;
+    if( doc["channels"].as<JsonArray>().size() == 0 ) {
+        if( logIt )
+            rlog.printf( "reader %s: no channels in reply (%u bytes)\n", READER_HOSTS[reader], body.length() );
+        return false;
     }
 
-    // For: VCC -> NTC -> ADC junction -> fixed resistor -> GND
-    float ntcResistance = R_FIXED * ( ( VCC_MV / millivolts ) - 1.0f );
+    const uint32_t now = millis();
 
-    // Beta equation
-    float temperatureK = 1.0f / ( ( 1.0f / T0_K ) + ( log( ntcResistance / R0 ) / BETA ) );
+    for( JsonObject c : doc["channels"].as<JsonArray>() ) {
+        const int ch = c["ch"] | -1;
+        const char *status = c["status"] | "";
+        const uint32_t age = c["age_ms"] | UINT32_MAX;
+        const bool ok = strcmp( status, "ok" ) == 0 && !c["temp_c"].isNull() && age < TEMP_STALE_MS;
 
-    return temperatureK - 273.15f;
-}
+        for( int i = 0; i < numChannels; i++ ) {
+            if( SENSOR_MAP[i].reader != reader || SENSOR_MAP[i].channel != ch )
+                continue;
 
-/* example usage
-float filtered = 0.0f;  // Initialize once
-float alpha = 0.2f;     // Lower = smoother, slower response
-
-float output = ewmaFilter(new_sample, alpha, &filtered);
-*/
-
-float ewmaFilter( float input, float alpha, float *state ) {
-    // alpha should be between 0.0f and 1.0f
-    *state = alpha * input + ( 1.0f - alpha ) * ( *state );
-    return *state;
-}
-
-// added support for a 1mv deadband
-
-// Returns <0 on error, millivolts average otherwise.
-// Fills a ring buffer of count elements on the first run.
-// After the ring buffer is full, it adds overSampling new data points,
-// averages the buffer, and returns that average.
-// The buffer is freed and recreated if count changes.
-// Not reentrant-safe; used on a single core/function/loop.
-
-float readStableMilliVolts( int pin, int count, int extra ) {
-    // All of the static state per pin data...
-    const int maxPin = 20; // max ADC pins on an ESP32-S3
-    static int16_t *data[maxPin] = {};
-    static size_t dataCount[maxPin] = {};
-    static size_t stored[maxPin] = {};
-    static size_t nextIndex[maxPin] = {};
-    static float ewma[maxPin] = {};
-
-    // Deadband state: values are millivolts, not raw ADC counts.
-    static float lastAverage[maxPin] = {};
-    static bool haveLastAverage[maxPin] = {};
-
-    int newReadings = 0; // Not static, so we get extraReadings new readings every call
-
-    if( pin < 0 || pin >= maxPin || count == 0 ) {
-    	rlog.printf("readStableMilliVolts: invalid pin: %d\n",pin);
-        return -1;
-    }
-
-    if( count > SIZE_MAX / sizeof( *data[pin] ) )
-        return -2;
-
-    // Recreate the buffer if the requested window size changed.
-    if( count != dataCount[pin] ) {
-        rlog.printf( "re/creating adc ring buffer of size %zu with extra %d\n", count, extra );
-        int16_t *tmp = (int16_t *)calloc( count, sizeof( *data[pin] ) );
-
-        if( tmp == nullptr )
-            return -3;
-
-        free( data[pin] );
-        data[pin] = tmp;
-        dataCount[pin] = count;
-        stored[pin] = 0;
-        nextIndex[pin] = 0;
-        haveLastAverage[pin] = false;
-    }
-
-    const unsigned long start = millis();
-
-    while( true ) {
-        const int16_t reading = (int16_t)analogReadMilliVolts( pin );
-
-        data[pin][nextIndex[pin]] = reading;
-        nextIndex[pin] = ( nextIndex[pin] + 1 ) % count;
-
-        if( stored[pin] < count )
-            stored[pin]++;
-        else
-            newReadings++; // Counts new readings after the ring buffer is full
-
-        // Once we have extraReadings + a full ring buffer, return the average.
-        if( newReadings >= extra ) {
-            int16_t low = data[pin][0];
-            int16_t high = data[pin][0];
-            int32_t sum = 0;
-
-            for( size_t i = 0; i < count; i++ ) {
-                if( data[pin][i] < low )
-                    low = data[pin][i];
-
-                if( data[pin][i] > high )
-                    high = data[pin][i];
-
-                sum += data[pin][i];
-            }
-
-            float average = ( (float)sum / (float)count );
-
-            // average = roundf(average * 100.0) / 100.0;
-
-            // Hold the previous result if the new average is within +/- 0.01 C.
-            // This messes with the direction finding, we're better off dealing with a
-            // little noise
-            if( 0 ) // testing
-                if( haveLastAverage[pin] ) {
-                    const float difference = ntcTemperatureC( average ) - ntcTemperatureC( lastAverage[pin] );
-
-                    if( fabsf( difference ) <= 0.01 )
-                        return lastAverage[pin];
-                }
-
-            // ewma the number
-            if( 0 ) {
-                const float alpha = 0.04f; // Lower = smoother, slower response
-
-                if(ewma[pin] == 0)
-                	ewma[pin] = average;
-                //if(pin == 16)
-                	//Serial.printf("raw C: %6.3f ",ntcTemperatureC( average ) );
-                
-                float output = ewmaFilter( average, alpha, &ewma[pin] );
-
-                lastAverage[pin] = output;
+            if( ok ) {
+                const float t = c["temp_c"].as<float>();
+                tempC[i] = t;
+                lastGoodTempC[i] = t;
+                tempUpdatedMs[i] = now - age;
             } else {
-                lastAverage[pin] = average;
+                tempC[i] = NAN;
             }
-
-            haveLastAverage[pin] = true;
-            return ( lastAverage[pin] );
         }
     }
+
+    return true;
+}
+
+// true when every mapped channel has had at least one good reading
+bool allTempsSeen() {
+    for( int i = 0; i < numChannels; i++ )
+        if( SENSOR_MAP[i].reader >= 0 && tempUpdatedMs[i] == 0 )
+            return false;
+    return true;
 }
 
 /******************/
@@ -650,12 +444,11 @@ float readStableMilliVolts( int pin, int count, int extra ) {
 // returns the duty for a given percent and max duty
 #define DUTY( percent, maxduty ) (int)( percent * (float)maxduty / 100.0f )
 
-const int numSwitches = 4;
 const uint32_t periodMs = 2000;
 const uint32_t maxDuty = periodMs / portTICK_PERIOD_MS; // actual number of real duty levels
-const uint32_t dutyStep = maxDuty / numSwitches;
+const uint32_t dutyStep = maxDuty / NUM_COOLERS;
 
-bool disableChannel[4] = {};
+bool disableChannel[NUM_COOLERS] = {};
 
 bool isDisabled( int chan ) {
 
@@ -667,13 +460,7 @@ bool isDisabled( int chan ) {
     // check for manual disable (gem menu disable options)
     // manual disables do not timeout and persist across power cycles
 
-    if( disableChan1 && chan == 0 )
-        return true;
-    if( disableChan2 && chan == 1 )
-        return true;
-    if( disableChan3 && chan == 2 )
-        return true;
-    if( disableChan4 && chan == 3 )
+    if( chan >= 0 && chan < NUM_COOLERS && disableChan[chan] )
         return true;
 
     return false;
@@ -692,7 +479,7 @@ Relies on external variables:
 */
 void switchTask( void *parameter ) {
     // physical outputs
-    int outputs[numSwitches];
+    int outputs[NUM_COOLERS];
     uint32_t duty = 0;
     bool changed = false;
 
@@ -703,11 +490,11 @@ void switchTask( void *parameter ) {
           //  duty = DUTY( scaledPercent, maxDuty );
           	duty = DUTY( curDutyPercent, maxDuty );
             
-          	for( int i = 0; i < numSwitches; i++ ) {
+          	for( int i = 0; i < NUM_COOLERS; i++ ) {
                 if( isDisabled( i ) ) {
                     outputs[i] = LOW;
                 } else {
-                    outputs[i] = softwarePwm( duty, periodMs, ( periodMs / numSwitches ) * i );
+                    outputs[i] = softwarePwm( duty, periodMs, ( periodMs / NUM_COOLERS ) * i );
                 }
 
                 digitalWrite( COOLER_PIN[i], outputs[i] );
@@ -719,7 +506,7 @@ void switchTask( void *parameter ) {
             // out of sync it really shouldn't matter...
             // if( xSemaphoreTake( powerMutex, pdMS_TO_TICKS( 20 ) ) == pdTRUE ) {
 
-            for( int i = 0; i < numSwitches; i++ ) {
+            for( int i = 0; i < NUM_COOLERS; i++ ) {
                 if( outputs[i] != powerSetting[i] )
                     changed = true;
 
@@ -756,7 +543,7 @@ void switchTask( void *parameter ) {
 TaskHandle_t switchTaskHandle = nullptr;
 
 void setupSwitchTask() {
-    for( int i = 0; i < numSwitches; ++i ) {
+    for( int i = 0; i < NUM_COOLERS; ++i ) {
         pinMode( COOLER_PIN[i], OUTPUT );
         digitalWrite( COOLER_PIN[i], LOW );
     }
@@ -820,108 +607,65 @@ void notifyHeaderTask() {
     if( headerTaskHandle != nullptr )
         xTaskNotifyGive( headerTaskHandle );
 }
-/*
-Depending on how NTC's are wired and what resistance is used for the fixed resistor.  The
-min/max voltages read by the esp32's ADC will change.
+// Polls the thermistor readers once a second, then feeds the graphs.
+void remoteTempTask( void *param ) {
+    (void)param;
 
-10K fixed resistor:
-
-Assuming a 10 kΩ NTC at 25°C, β = 3950 K, and an ideal 3.3 V divider with a 10 kΩ fixed resistor:
-
-| Temperature | NTC to VCC, fixed resistor to GND | Fixed resistor to VCC, NTC to GND
-| −10°C | 0.48 V | 2.82 V |
-| 0°C | 0.76 V | 2.54 V |
-| 10°C | 1.09 V | 2.21 V |
-| 20°C | 1.46 V | 1.84 V |
-| 25°C | 1.65 V | 1.65 V |
-| 30°C | 1.83 V | 1.47 V |
-| 40°C | 2.16 V | 1.14 V |
-
-Across the range, **NTC to VCC** reads low at −10°C (about **0.48 V**) and high at 40°C (about **2.16 V**). **NTC to GND** reads high at −10°C (about **2.82
-V**) and low at 40°C (about **1.14 V**). These are calculated divider voltages; ADC input loading and resistor/thermistor tolerances may affect actual readings.
-
-37k fixed resistor:
-
-| Temperature | NTC to VCC, 37 kΩ resistor to GND | 37 kΩ resistor to VCC, NTC to GND
-| −10°C | 1.28 V | 2.02 V |
-| 0°C | 1.73 V | 1.57 V |
-| 10°C | 2.14 V | 1.16 V |
-| 20°C | 2.46 V | 0.84 V |
-| 25°C | 2.60 V | 0.70 V |
-| 30°C | 2.71 V | 0.59 V |
-| 40°C | 2.89 V | 0.41 V |
-
-Across −10°C to 40°C, the first orientation ranges from **1.28 V to 2.89 V**; the second ranges from **2.02 V down to 0.41 V**. These are ideal calculated
-values.
-
-Summery:
-
-    We use analogReadMilliVolts which returns a number with 11.6884 bits of information (log2(3300mV))
-
-    Then we use multi sampling (upto 256 samples) to generate another ~3bits (64 samples) or
-    ~4bits (256 samples) bits of information. (multi samples configured in the GEM menu)
-
-    We then take that 14.7 - 15.7 bit number, scale it to myriovolts (10,000th of a volt) and store it into the 15 bit interger
-    (+/- 32767) with ringBufGraph.  The ringBufGraph is only used for display so a little clipping isn't going to matter much,
-    but the graphs look a lot better when using the full 15bits available.
-
-    The highest voltage returned from any of the combinations above was 2.89v, which when converted to an interger myrioVolts
-    (1/10000 of a volt), becomes 28,900 (~14.818 bits) which just fits into the 15bits (max 32767) of an int16_t .
-
-    This may seem like a lot of extra work, but it means being able to measure the temperature down to a hundred of a C and
-    see a 0.01C change on the graphs.
-*/
-
-void ADCTask( void *prarm ) {
     for( ;; ) {
-        unsigned long start = millis();
+        const unsigned long start = millis();
 
-        for( int i = 0; i < numChannels; i++ ) {
-
-            // Then we scale it to myriovolts and store it into the 15 bit ringBufGraph.
-            int adcRingBufferSize = windowLength * overSampling;
-            float average = readStableMilliVolts( adcPins[i], adcRingBufferSize, overSampling ) + adcCorrection[i];
-
-            adcValues[i] = average;
-
-            rbufCycle( rbg[i], average );
-
-            // Serial.printf("adc read of channel %d took %lums\n",i,millis()-start);
+        if( WiFi.status() == WL_CONNECTED ) {
+            for( int r = 0; r < numReaders; r++ ) {
+                if( pollReader( r ) ) {
+                    if( readerFailCount[r] >= 3 )
+                        rlog.printf( "reader %s is back\n", READER_HOSTS[r] );
+                    readerFailCount[r] = 0;
+                } else if( ++readerFailCount[r] == 3 ) {
+                    rlog.printf( "reader %s is not answering\n", READER_HOSTS[r] );
+                }
+            }
         }
 
-        // this is only used to tell setup() that it's safe to startup the graphing
-        ADCReady = true;
+        // anything we haven't heard about recently is invalid
+        const uint32_t now = millis();
+        for( int i = 0; i < numChannels; i++ ) {
+            if( SENSOR_MAP[i].reader < 0 || tempUpdatedMs[i] == 0 || now - tempUpdatedMs[i] > TEMP_STALE_MS )
+                tempC[i] = NAN;
+        }
 
-        // keep track of time used so we and keep a steady 1 sec update
+        // The graphs can't hold NAN, so a missing reading repeats the last good
+        // one there. The control and safety code still see NAN in tempC[].
+        if( !tempsReady && allTempsSeen() )
+            tempsReady = true;
+
+        if( tempsReady ) {
+            for( int i = 0; i < numChannels; i++ ) {
+                if( tempUpdatedMs[i] != 0 )
+                    rbufCycle( rbg[i], lastGoodTempC[i] );
+            }
+        }
+
+        // keep a steady 1 second update
         const unsigned long usedMs = millis() - start;
-
         if( usedMs >= 1000 )
-            rlog.printf( "ADCTask: took %lums to read data for all channels\n", usedMs );
+            rlog.printf( "remoteTempTask: took %lums to poll the readers\n", usedMs );
 
-        // if we finish early (<1second) then wait for the next second
-        const unsigned long delay = constrain( 1000 - usedMs, 1, 1000 );
-
-        // lets not hog the cpu and keep a 1 sec time budget
-
-        vTaskDelay( pdMS_TO_TICKS( delay ) );
+        vTaskDelay( pdMS_TO_TICKS( constrain( 1000 - (long)usedMs, 1L, 1000L ) ) );
     }
 }
 
-TaskHandle_t ADCTaskHandle = nullptr;
+TaskHandle_t remoteTempTaskHandle = nullptr;
 
-void setupADCTask() {
-    BaseType_t ok =
-        // xTaskCreatePinnedToCore(
-        xTaskCreate( ADCTask, "ADC Reading",
-                     8192,          // stack size
-                     nullptr,       // Task parameter
-                     1,             // lowest priority
-                     &ADCTaskHandle // Task handle
-                                    //     ,1 // core number
-        );
+void setupRemoteTempTask() {
+    BaseType_t ok = xTaskCreate( remoteTempTask, "Remote temps",
+                                 8192,                 // stack size
+                                 nullptr,              // Task parameter
+                                 1,                    // lowest priority
+                                 &remoteTempTaskHandle // Task handle
+    );
 
     if( ok != pdPASS ) {
-        rlog.println( "Could not create ADC task" );
+        rlog.println( "Could not create remote temperature task" );
     }
 }
 // handles the TFT display output
@@ -933,22 +677,19 @@ void graphTask( void *parameter ) {
         if( enableGraph ) {
             const int16_t headerHeight = 20;
             const int16_t xSpacing = 120;
-            const int16_t ySpacing = ( TFT_HEIGHT - headerHeight ) / 5; // -1
+            const int16_t ySpacing = ( TFT_HEIGHT - headerHeight ) / 4;
             const int16_t graphHeight = ySpacing - 2;
             const int16_t graphWidth = xSpacing - 4;
 
             // -1 == all channels
             if( curChannel == -1 ) {
                 if( xSemaphoreTake( displayMutex, pdMS_TO_TICKS( 200 ) ) == pdTRUE ) {
+                    // R0-R3 in the left column, R4-R7 in the right
                     for( int chan = 0; chan < 4; chan++ )
-                        drawGraph( tft, chan, 1, ySpacing * chan + headerHeight, graphWidth, graphHeight, BLUE );
+                        drawGraph( tft, chan, 1, ySpacing * chan + headerHeight, graphWidth, graphHeight, channelColor( chan ) );
 
                     for( int chan = 0; chan < 4; chan++ )
-                        drawGraph( tft, chan + 4, 1 + xSpacing, ySpacing * chan + headerHeight, graphWidth, graphHeight, RED );
-
-                    // row 5 - the main cold output and hot end output
-                    drawGraph( tft, 8, 1, ySpacing * 4 + headerHeight, graphWidth, graphHeight, BLUE );
-                    drawGraph( tft, 9, xSpacing, ySpacing * 4 + headerHeight, graphWidth, graphHeight, RED );
+                        drawGraph( tft, chan + 4, 1 + xSpacing, ySpacing * chan + headerHeight, graphWidth, graphHeight, channelColor( chan + 4 ) );
                     xSemaphoreGive( displayMutex );
                 } else {
                     rlog.println( "failed to get displayMutex in graphTask:all channels" );
@@ -1080,85 +821,52 @@ void clearPrint( Adafruit_GFX &display, const char *text, int16_t x, int16_t y, 
 // text mode tft display
 
 void drawAdcDisplay() {
-    int row, col, x, y, chan;
+    int x, y, chan;
     char buf[64];
     float temp;
     static unsigned long lastSlopeCalc, lastLog;
     unsigned long now = millis();
     static float oldTemp, slope;
-    float hotSum = 0;
-    float coldSum = 0;
-    float hotAvg;
-    float coldAvg;
-    int scale;
+    int scale = 0;
 
-    if( now - lastLog > 10000 )
-        Serial.println( "====== ADC Readings =======\n" );
+    const bool logNow = now - lastLog > 10000;
 
-    for( chan = 0; chan < 10; chan++ ) {
-        row = chan;
-        col = 0;
+    if( logNow )
+        Serial.println( "====== Temperatures =======\n" );
 
+    for( chan = 0; chan < numChannels; chan++ ) {
         x = 0;
-        y = row * 22;
+        y = chan * 22;
 
-        temp = ntcTemperatureC( adcValues[chan] );
-
-        if( chan < 4 )
-            coldSum += temp;
-        if( chan >= 4 && chan < 8 )
-            hotSum += temp;
+        temp = tempC[chan];
 
         struct rbufGraph *graph = rbg[chan];
-        scale = min( rbufMaxScale( rbg[chan] ), 5 );
+        scale = min( rbufMaxScale( graph ), 5 );
         struct rbuf *rb = graph->rb[scale];
 
-        slope = rbufCalcSlope( rb ) / 60.0; // convert to C/Minute
+        float chanSlope = rbufCalcSlope( rb ) / 60.0; // convert to C/Minute
 
-        // if(millis() < 240000)
-        //	slope = 0.0;
-
-        snprintf( buf, 64, "%-2s %6.3fC %6.3fC ", channelName( chan ), temp, slope );
+        if( isfinite( temp ) )
+            snprintf( buf, 64, "%-2s %6.3fC %6.3fC ", channelName( chan ), temp, chanSlope );
+        else
+            snprintf( buf, 64, "%-2s  ---.---C          ", channelName( chan ) );
 
         clearPrint( tft,
                     buf, // text string
                     10 + x, 20 + y,
-                    WHITE, // fg color
-                    BLACK, // bg color
-                    2,     // text size
-                    2      // padding
+                    channelColor( chan ), // fg color
+                    BLACK,                // bg color
+                    2,                    // text size
+                    2                     // padding
         );
 
-        if( now - lastLog > 10000 ) {
-            float nextTemp, crossTemp;
+        if( logNow )
+            Serial.printf( "%s Slope: %9.6fC/M\n", buf, chanSlope );
+    }
 
-            if( chan < 4 ) {
-                nextTemp = ntcTemperatureC( adcValues[chan + 4] );
-                crossTemp = ntcTemperatureC( adcValues[7 - chan] );
-            } else if( chan >= 4 && chan < 8 ) {
-                nextTemp = ntcTemperatureC( adcValues[chan - 4] );
-                crossTemp = 0;
-            } else if( chan == 8 ) {
-                nextTemp = ntcTemperatureC( adcValues[9] );
-                crossTemp = 0;
-            } else if( chan == 9 ) {
-                nextTemp = ntcTemperatureC( adcValues[8] );
-                crossTemp = 0;
-            }
-            float diff = temp - nextTemp;
-            float diff2 = temp - crossTemp;
+    temp = tempC[CH_TOWER];
 
-            // add on some extra info for the serial port
-            if( chan < 4 )
-                Serial.printf( "%s C%d-H%d: %7.3f C%d-H%d: %7.3f Slope: %9.6fC/M\n", buf, chan + 1, chan + 1, diff, chan + 1, 3 - chan + 1, diff2, slope );
-            else
-                Serial.printf( "%s C-H: %7.3f Slope: %9.6fC/M\n", buf, diff, slope );
-        }
-    } // end for loop
-
-    temp = ntcTemperatureC( adcValues[8] ); // Cold Tower
-
-    if( now - lastSlopeCalc > 1000 ) {
+    if( now - lastSlopeCalc > 1000 && isfinite( temp ) ) {
         slope = ( temp - oldTemp ) / (float)( ( now - lastSlopeCalc ) / 1000.0 );
 
         if( now - lastSlopeCalc > 60000 * 10 ) {
@@ -1167,53 +875,15 @@ void drawAdcDisplay() {
         }
     }
 
-    if( now - lastLog > 10000 ) {
-        coldAvg = coldSum / 4.0;
-        hotAvg = hotSum / 4.0;
-
+    if( logNow ) {
         Serial.println();
-
         Serial.printf( "using scale: %d - %lu\n", scale, millis() );
-
-        Serial.printf( "Cold Average: %6.3f\n", coldAvg );
-        for( int i = 0; i < 4; i++ ) {
-            temp = ntcTemperatureC( adcValues[i] );
-            Serial.printf( "C%d: %6.3f - average = %6.3f\n", i + 1, temp, temp - coldAvg );
-        }
-
-        Serial.println();
-        Serial.printf( "Hot Average: %6.3f\n", hotAvg );
-        for( int i = 0; i < 4; i++ ) {
-            temp = ntcTemperatureC( adcValues[i + 4] );
-            Serial.printf( "H%d: %6.3f - average = %6.3f\n", i + 1, temp, temp - hotAvg );
-        }
-
-        Serial.printf( "\nCT 60 Second Slope: %0.6f C/M  duty: %6.3f%%\n", slope * 60.0, curDutyPercent );
-
-        /*
-            enable if you want to see correction numbers that would balance your C1-4 and H1-4 temperature readings
-
-            The four cold channels and the four hot channels each go into a manifold and become one coolant stream.
-            That should make them all the same temperature, more or less, in a perfect world.  The real world is
-            a little different.  Different resistance (both electrical and mechanical) will result in different
-            flows (amps and l/Hr) and thus different temperatures.
-
-            how to use:
-
-            One time correction:
-            let the system set overnight with all channels disabled (no peliter power), then grab the correction line
-            from the serial output and replace the line at the top of adcRead(), then turn off nws mode.
-
-            Full NWS/NOAA mode
-            Just enable this line and leave it on.  It will calculate the correct offsets and apply them as it runs.
-        */
-
-        // balanceCorrection();
-
+        Serial.printf( "Cold - hot (R5 - R6): %7.3f\n", tempC[CH_COLD] - tempC[CH_HOT] );
+        Serial.printf( "\nTower 60 Second Slope: %0.6f C/M  duty: %6.3f%%\n", slope * 60.0, curDutyPercent );
         Serial.println( "=====\n" );
 
         lastLog = now;
-    } // lastLog check
+    }
 }
 
 const uint16_t WAIT_BACKGROUND = 0x0000;    // Black
@@ -1364,9 +1034,6 @@ static void loadSettings() {
 
     rlog.println( "loadSettings()" );
 
-    overSampling = readInt( "overSampling", overSampling );
-    windowLength = readInt( "windowLength", windowLength );
-
     setPointT = readFloat( "setPointT", setPointT );
     setPointM = readFloat( "setPointM", setPointM );
     waterMark = readFloat( "waterMark", waterMark );
@@ -1388,29 +1055,14 @@ static void loadSettings() {
         curChannel = -1;
     graphAll = ( curChannel == -1 );
 
-    for( int i = 0; i < 4; i++ ) {
+    for( int i = 0; i < NUM_COOLERS; i++ ) {
         char key[12];
 
         //       snprintf(key, sizeof(key), "power%d", i);
         //       powerSetting[i] = readBool(key, powerSetting[i]);
 
         snprintf( key, sizeof( key ), "disable%d", i );
-        bool disabled = readBool( key, false );
-
-        switch( i ) {
-        case 0:
-            disableChan1 = disabled;
-            break;
-        case 1:
-            disableChan2 = disabled;
-            break;
-        case 2:
-            disableChan3 = disabled;
-            break;
-        case 3:
-            disableChan4 = disabled;
-            break;
-        }
+        disableChan[i] = readBool( key, false );
     }
 
     prefs.end();
@@ -1429,8 +1081,6 @@ void saveSettings() {
 
     rlog.println( "saveSettings()" );
 
-    writeInt( "overSampling", overSampling );
-    writeInt( "windowLength", windowLength );
 
     writeFloat( "setPointT", setPointT );
     writeFloat( "setPointM", setPointM );
@@ -1448,7 +1098,7 @@ void saveSettings() {
     writeInt( "curScale", curScale );
     writeBool( "enableGraph", enableGraph );
 
-    for( int i = 0; i < 4; i++ ) {
+    for( int i = 0; i < NUM_COOLERS; i++ ) {
         char key[12];
 
         // powersettings are now
@@ -1456,24 +1106,7 @@ void saveSettings() {
         //        writeBool(key, powerSetting[i]);
 
         snprintf( key, sizeof( key ), "disable%d", i );
-        bool disabled = false;
-
-        switch( i ) {
-        case 0:
-            disabled = disableChan1;
-            break;
-        case 1:
-            disabled = disableChan2;
-            break;
-        case 2:
-            disabled = disableChan3;
-            break;
-        case 3:
-            disabled = disableChan4;
-            break;
-        }
-
-        writeBool( key, disabled );
+        writeBool( key, disableChan[i] );
     }
 
     prefs.end();
@@ -1512,10 +1145,8 @@ const char *tStr( unsigned long ms ) {
     return buf;
 }
 
-// FIXME: this can crash
-
 void clearGraphs() {
-    for( int i; i < numChannels; i++ )
+    for( int i=0; i < numChannels; i++ )
         rbufClearAll( rbg[i] );
 }
 void saveGraphs() {
@@ -1547,6 +1178,15 @@ void loadGraphs() {
 
 // export the gem channel names for use outside of gem
 
+// TFT color for a channel: blue for the cold side, red for the hot side
+uint16_t channelColor( int chan ) {
+    if( chan == CH_TOWER || chan == CH_COLD )
+        return BLUE;
+    if( chan == CH_HOT || chan == CH_TANK )
+        return RED;
+    return WHITE;
+}
+
 const char *channelName( int chan ) {
     int i;
 
@@ -1565,14 +1205,10 @@ GEMSpinner scaleSpinner( scaleBounds );
 
 GEMSpinnerBoundariesFloat setPointBounds = { .step = 0.1, .min = -20.0, .max = 20.0 };
 GEMSpinnerBoundariesFloat waterMarkBounds = { .step = 0.01, .min = 0.0, .max = 5.0 };
-GEMSpinnerBoundariesInt adcBoundsRing = { .step = 1, .min = 1, .max = 60 };          // adc's ring buffer size
-GEMSpinnerBoundariesInt adcBoundsOverSampling = { .step = 4, .min = 4, .max = 256 }; // how many new readings to take per cycle
 
 GEMSpinner setPointTSpinner( setPointBounds );
 GEMSpinner setPointMSpinner( setPointBounds );
 GEMSpinner waterMarkSpinner( waterMarkBounds );
-GEMSpinner adcSpinnerRing( adcBoundsRing );
-GEMSpinner adcSpinnerOverSampling( adcBoundsOverSampling );
 
 GEMPage menuPageMain( "Settings" );
 
@@ -1593,13 +1229,10 @@ GEMItem menuItemKBias( "kBias", kBias, saveSettings );
 GEMItem menuItemWaterMark( "Watermark:", waterMark, waterMarkSpinner, saveSettings );
 GEMItem menuItemEngineSelect( "Engine:", curEngine, engineSelect, saveSettings );
 
-GEMItem menuItemDisableChan1( "DisableC1:", disableChan1, saveSettings );
-GEMItem menuItemDisableChan2( "DisableC2:", disableChan2, saveSettings );
-GEMItem menuItemDisableChan3( "DisableC3:", disableChan3, saveSettings );
-GEMItem menuItemDisableChan4( "DisableC4:", disableChan4, saveSettings );
+// one "DisableC<n>:" item per cooler, created in setupMenu()
+char menuDisableChanLabel[NUM_COOLERS][16];
+GEMItem *menuItemDisableChan[NUM_COOLERS];
 
-GEMItem menuItemWindowLength( "Wndow Len:", windowLength, adcSpinnerRing, saveSettings );
-GEMItem menuItemOverSampling( "OverSamp:", overSampling, adcSpinnerOverSampling, saveSettings );
 GEMItem menuItemShowMem( "Show Mem", showMem );
 GEMItem menuItemShowLogs( "Show Log", showLogs );
 GEMItem menuItemClearGraphs( "Clear Graph", clearGraphs );
@@ -1849,12 +1482,17 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
         <div id="towerGraph"></div>
         <div id="tankGraph"></div>
       </div>
+      <h2>Other sensors</h2>
+      <div class="group">
+        <div id="otherGraphsA"></div>
+        <div id="otherGraphsB"></div>
+      </div>
     </div>
     <div id="singleGraph"></div>
   </section>
 
 <script>
-  const names = ['C1','C2','C3','C4','H1','H2','H3','H4','Tower','Tank'];
+  const names = ['R0 Tower','R1','R2','R3','R4','R5 Cold','R6 Hot','R7 Tank'];
   const $ = id => document.getElementById(id);
 
   const channelSelect = $('curChannel');
@@ -1863,7 +1501,15 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
     channelSelect.add(new Option(name, String(ch)))
   );
 
-  for (let i = 0; i < 4; i++) {
+  // number of coolers comes from the firmware (length of powerSetting[] in /api/config)
+  let numCoolers = 0;
+
+  function buildCoolerControls(n) {
+    if (n === numCoolers) return;
+    numCoolers = n;
+    $('powerSettings').innerHTML = '';
+    $('disabledChannels').innerHTML = '';
+  for (let i = 0; i < n; i++) {
     $('powerSettings').insertAdjacentHTML(
       'beforeend',
       `<div id="power${i}" class="power-indicator">Channel C${i + 1}: --</div>`
@@ -1873,6 +1519,7 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       'beforeend',
       `<label><input type="checkbox" id="disable${i}"> Disable C${i + 1}</label>`
     );
+  }
   }
 
   function renderPowerSettings(values) {
@@ -1897,10 +1544,12 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
     return card;
   }
 
-  [0,1,2,3].forEach(ch => $('coldGraphs').appendChild(makeCard(ch)));
-  [4,5,6,7].forEach(ch => $('hotGraphs').appendChild(makeCard(ch)));
-  $('towerGraph').appendChild(makeCard(8));
-  $('tankGraph').appendChild(makeCard(9));
+  $('coldGraphs').appendChild(makeCard(5));
+  $('hotGraphs').appendChild(makeCard(6));
+  $('towerGraph').appendChild(makeCard(0));
+  $('tankGraph').appendChild(makeCard(7));
+  [1,2].forEach(ch => $('otherGraphsA').appendChild(makeCard(ch)));
+  [3,4].forEach(ch => $('otherGraphsB').appendChild(makeCard(ch)));
 
   function graphUrl(ch) {
     return '/graph?ch=' + ch + '&t=' + Date.now();
@@ -1917,7 +1566,7 @@ function updateGraphView() {
   $('graphs').style.display = '';
 
   if (all) {
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < names.length; i++) {
       const img = $('graph' + i);
       img.style.display = graphEnabled ? 'block' : 'none';
 
@@ -1958,7 +1607,7 @@ function updateGraphView() {
       autoZoom: $('autoZoom').checked,
       curScale: Number($('curScale').value),
       enableGraph: $('enableGraph').checked,
-      disableChan: [0,1,2,3].map(i => $('disable' + i).checked)
+      disableChan: Array.from({length: numCoolers}, (_, i) => $('disable' + i).checked)
     };
   }
 
@@ -1971,12 +1620,12 @@ function updateGraphView() {
     $('curScale').value = s.curScale ?? 5;
     $('enableGraph').checked = s.enableGraph ?? true;
 
-    (s.powerSetting || [true,true,true,true]).forEach((v, i) => {
-      renderPowerSettings(s.powerSetting);
-    });
+    if (Array.isArray(s.powerSetting)) buildCoolerControls(s.powerSetting.length);
+    renderPowerSettings(s.powerSetting);
 
-    (s.disableChan || [false,false,false,false]).forEach((v, i) => {
-      $('disable' + i).checked = Boolean(v);
+    (s.disableChan || []).forEach((v, i) => {
+      const el = $('disable' + i);
+      if (el) el.checked = Boolean(v);
     });
 
     updateGraphView();
@@ -2062,7 +1711,7 @@ function updateGraphView() {
   $('graphs').style.display = '';
 
   if (all) {
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < names.length; i++) {
       setGraph($('graph' + i), i, graphEnabled);
     }
     return;
@@ -2085,7 +1734,7 @@ function refreshVisibleGraphs() {
   const ch = Number(channelSelect.value);
 
   if (ch === -1) {
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < names.length; i++) {
       const img = $('graph' + i);
       if (img.style.display !== 'none') loadGraph(img, i);
     }
@@ -2202,11 +1851,11 @@ static void handleValues() {
     json.reserve( 128 );
     json += '[';
 
-    for( int channel = 0; channel < 10; ++channel ) {
+    for( int channel = 0; channel < numChannels; ++channel ) {
         if( channel > 0 )
             json += ',';
 
-        float temperature = ntcTemperatureC( adcValues[channel] );
+        float temperature = tempC[channel];
         if( isfinite( temperature ) ) {
             json += String( temperature, 1 );
         } else {
@@ -2236,22 +1885,9 @@ static void handleGetConfig() {
     JsonArray power = doc.createNestedArray( "powerSetting" );
     JsonArray disabled = doc.createNestedArray( "disableChan" );
 
-    for( int i = 0; i < 4; i++ ) {
+    for( int i = 0; i < NUM_COOLERS; i++ ) {
         power.add( powerSetting[i] );
-        switch( i ) {
-        case 0:
-            disabled.add( disableChan1 );
-            break;
-        case 1:
-            disabled.add( disableChan2 );
-            break;
-        case 2:
-            disabled.add( disableChan3 );
-            break;
-        case 3:
-            disabled.add( disableChan4 );
-            break;
-        }
+        disabled.add( disableChan[i] );
     }
 
     char json[512];
@@ -2290,24 +1926,9 @@ static void handlePostConfig() {
 
     JsonArrayConst disabled = doc["disableChan"].as<JsonArrayConst>();
 
-    for( int i = 0; i < 4; i++ ) {
-        if( i < disabled.size() ) {
-            bool value = disabled[i].as<bool>();
-            switch( i ) {
-            case 0:
-                disableChan1 = value;
-                break;
-            case 1:
-                disableChan2 = value;
-                break;
-            case 2:
-                disableChan3 = value;
-                break;
-            case 3:
-                disableChan4 = value;
-                break;
-            }
-        }
+    for( int i = 0; i < NUM_COOLERS; i++ ) {
+        if( i < disabled.size() )
+            disableChan[i] = disabled[i].as<bool>();
     }
 
     saveSettings();
@@ -3058,8 +2679,8 @@ uint32_t msUntilNextPwmEdge( uint32_t duty ) {
     const uint32_t basePhase = millis() % periodMs;
     uint32_t earliestEdgeMs = UINT32_MAX;
 
-    for( int i = 0; i < numSwitches; i++ ) {
-        const uint32_t offsetMs = ( periodMs / numSwitches ) * i;
+    for( int i = 0; i < NUM_COOLERS; i++ ) {
+        const uint32_t offsetMs = ( periodMs / NUM_COOLERS ) * i;
         const uint32_t phaseMs = ( basePhase + offsetMs ) % periodMs;
 
         const uint32_t untilEdgeMs = ( phaseMs < onTimeMs ) ? ( onTimeMs - phaseMs ) : ( periodMs - phaseMs );
@@ -3188,7 +2809,7 @@ void runEngine( logicEngine engine, char *engineName ) {
 
     // get temp first, setup will need it;
 
-    curTemp = ntcTemperatureC( adcValues[8] );
+    curTemp = tempC[CH_TOWER];
     
     // rounding
 	//    curTemp = roundf( curTemp * 100 ) / 100.0;
@@ -3859,16 +3480,21 @@ void safetyCheck() {
     const float maxTemp = 40.0;
     const float minTemp = setPointM; // configured in the gem menu
 
-    static unsigned long disableTimeout[4];
+    static unsigned long disableTimeout[NUM_COOLERS];
     static unsigned long lastLog[numChannels];
 
     unsigned long now = millis();
     const unsigned long timeoutLength = 60 * 1000; // 60 seconds defrost/cooloff period
 
-    for( int i = 0; i < numChannels; i++ ) {
-        const float temp = ntcTemperatureC( adcValues[i] );
+    // R0 tower, R5 cold side, R6 hot side and R7 tank. Each one covers all four
+    // coolers, so a fault on any of them turns all four off. A missing or stale
+    // reading is NAN and counts as a fault. R1-R4 are not checked.
+    const int safetyChannels[] = { CH_TOWER, CH_COLD, CH_HOT, CH_TANK };
 
-        // if too hot or too cold (frozen water block) turn off that channel or all if it's a CT or HT manifold
+    for( int i : safetyChannels ) {
+        const float temp = tempC[i];
+
+        // if too hot or too cold (frozen water block) turn off all four coolers
         if( !std::isfinite( temp ) || temp >= maxTemp || temp <= minTemp ) {
             if( !lastLog[i] || now - lastLog[i] > 30000 ) {
             	static char buf[200];
@@ -3879,20 +3505,14 @@ void safetyCheck() {
                 lastLog[i] = now;
             }
 
-            if( i < 4 ) {
-                disableChannel[i] = true;
-                disableTimeout[i] = now;
-            } else if( i < 8 ) {
-                disableChannel[i - 4] = true;
-                disableTimeout[i - 4] = now;
-            } else {
-                disableChannel[0] = disableChannel[1] = disableChannel[2] = disableChannel[3] = true;
-                disableTimeout[0] = disableTimeout[1] = disableTimeout[2] = disableTimeout[3] = now;
+            for( int c = 0; c < NUM_COOLERS; c++ ) {
+                disableChannel[c] = true;
+                disableTimeout[c] = now;
             }
         } // end error check
     }
 
-    for( int i = 0; i < 4; i++ ) {
+    for( int i = 0; i < NUM_COOLERS; i++ ) {
         // if the disable is old turn it off
         if( disableChannel[i] && now - disableTimeout[i] > timeoutLength ) {
             disableChannel[i] = false;
@@ -3969,7 +3589,7 @@ void setup() {
 
     tft.setTextWrap( false );
     tft.setBrightness( 255 );
-    tft.setRotation( 0 );
+    tft.setRotation( 2 ); // 180 degrees, display is mounted upside down
     tft.fillScreen( BLACK );
 
     rlog.printf( "PSRAM found: %s, total: %u, free: %u\n", psramFound() ? "yes" : "no", (unsigned)ESP.getPsramSize(), (unsigned)ESP.getFreePsram() );
@@ -3997,14 +3617,13 @@ void setup() {
     menuPageMain.addMenuItem( menuItemKBias );
     menuPageMain.addMenuItem( menuItemCurDutyPercent );
 
-    menuPageMain.addMenuItem( menuItemDisableChan1 );
-    menuPageMain.addMenuItem( menuItemDisableChan2 );
-    menuPageMain.addMenuItem( menuItemDisableChan3 );
-    menuPageMain.addMenuItem( menuItemDisableChan4 );
+    for( int i = 0; i < NUM_COOLERS; i++ ) {
+        snprintf( menuDisableChanLabel[i], sizeof( menuDisableChanLabel[i] ), "DisableC%d:", i + 1 );
+        menuItemDisableChan[i] = new GEMItem( menuDisableChanLabel[i], disableChan[i], saveSettings );
+        menuPageMain.addMenuItem( *menuItemDisableChan[i] );
+    }
 
     menuPageMain.addMenuItem( menuItemSetPointM );
-    menuPageMain.addMenuItem( menuItemWindowLength );
-    menuPageMain.addMenuItem( menuItemOverSampling );
     menuPageMain.addMenuItem( menuItemWaterMark );
 
     menuPageMain.addMenuItem( menuItemShowLogs );
@@ -4063,15 +3682,32 @@ void setup() {
         }
     }
     
-    // Configure ADC inputs.
-    configureAdcs();
+    // The temperatures come over Wi-Fi, so connect now instead of at the end of setup()
+    WiFi.mode( WIFI_STA );
+    WiFi.setAutoReconnect( true );
+    WiFi.begin( WIFI_SSID, WIFI_PASSWORD );
+    lastWiFiAttemptMs = millis();
 
-    // startup ADC collection of temperature data
-    setupADCTask();
+    rlog.println( "Connecting to Wi-Fi: " );
+    rlog.println( WIFI_SSID );
+    rlog.println( "MAC address: " );
+    rlog.println( WiFi.macAddress() );
 
-    // wait for adc buffers to be filled before moving on.
-    while( ADCReady == false )
+    printStaMac();
+
+    // start polling the thermistor readers
+    setupRemoteTempTask();
+
+    // Wait for a reading from every channel, but not forever. If a reader is
+    // down its channels stay NAN, and safetyCheck() keeps the coolers off.
+    const unsigned long waitStart = millis();
+    while( !tempsReady && millis() - waitStart < 30000 )
         updatePleaseWait( tft, true, WAIT_BACKGROUND );
+
+    if( !tempsReady ) {
+        rlog.println( "Not every thermistor reader answered; starting anyway" );
+        tempsReady = true;
+    }
 
     tft.cls();
 
@@ -4104,18 +3740,6 @@ void setup() {
 
     // setup the taks that controls the power output (software PWM)
     setupSwitchTask();
-
-    WiFi.mode( WIFI_STA );
-    WiFi.setAutoReconnect( true );
-    WiFi.begin( WIFI_SSID, WIFI_PASSWORD );
-    lastWiFiAttemptMs = millis();
-
-    rlog.println( "Connecting to Wi-Fi: " );
-    rlog.println( WIFI_SSID );
-    rlog.println( "MAC address: " );
-    rlog.println( WiFi.macAddress() );
-
-    printStaMac();
 
     // loop/setup runs at priority 1 on my system
     // you can check it by uncommenting this line
@@ -4180,7 +3804,6 @@ void loop() {
         readAdcs();
         timer("readAdcs", false);
 
-        // rlog.printf("adc8 test: %d - %lumS\n",(int)adcValues[8],now - lastAdcUpdate);
 
         lastAdcUpdate = now;
     }
@@ -4716,4 +4339,18 @@ ring buffer.  The returned value is the average of the ring buffer.  The smalles
 old method could detect was about 0.035C.  The new code can return stable values down to 0.001C.
 It's helped greatly the pid engine hold stable temperatures down to a few thousands of a C
 (+/- ~0.006C).
+
+Dec 12, 2026
+
+The temperatures now come from a separate thermistor-reader board
+(https://github.com/swalker2600/thermistor-reader): a D1 mini with an ADS1256
+that reads 8 NTC thermistors, oversamples them and converts to degrees C. This
+firmware no longer reads its own ADC pins. remoteTempTask() polls the reader's
+/api/temps over Wi-Fi once a second. The old ADC code, oversampling, filtering
+and calibration are gone (the version before this is peliter-ai-v12.ino.localadc).
+
+The channels are now R0-R7: R0 tower (control input), R5 cold side and R6 hot
+side of all four coolers, R7 tank. R1-R4 are only displayed. The graphs store
+degrees C instead of millivolts. A missing or stale reading is NAN, and the
+safety check turns all four coolers off until good readings come back.
 */

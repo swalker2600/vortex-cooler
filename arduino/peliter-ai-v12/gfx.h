@@ -24,8 +24,6 @@ float tempPredict( TempPredictor *p, uint32_t nowSeconds, float currentTemp, uin
 
 #endif
 
-float ntcTemperatureC( float millivolts );
-
 const int8_t CENTER = 0;
 
 const int8_t LEFT = -1;
@@ -71,34 +69,10 @@ static inline int16_t mapFloatToPixel( float value, float dataMin, float dataMax
     return (int16_t)( lroundf( mapped ) );
 }
 
-float ntcMilliVolts( float temperatureC );
-
+// graph data is in degrees C: round the range out to the nearest 0.1C
 void rbufRoundRangeUnlocked( struct rbuf *rb ) {
-
-    float minC = ntcTemperatureC( rb->min );
-    float maxC = ntcTemperatureC( rb->max );
-
-    minC = floorf( minC * 10.0f ) / 10.0f;
-    maxC = ceilf( maxC * 10.0f ) / 10.0f;
-
-    rb->min = ntcMilliVolts( minC );
-    rb->max = ntcMilliVolts( maxC );
-}
-
-float ntcFloor( float mv ) {
-	float C = ntcTemperatureC( mv );
-	
-	C = floorf( C * 10.0f ) / 10.0f;
-	
-	return(ntcMilliVolts( C ) );
-}
-
-float ntcCeil( float mv ) {
-	float C = ntcTemperatureC( mv );
-	
-	C = ceilf( C * 10.0f ) / 10.0f;
-	
-	return(ntcMilliVolts( C ) );
+    rb->min = floorf( rb->min * 10.0f ) / 10.0f;
+    rb->max = ceilf( rb->max * 10.0f ) / 10.0f;
 }
 
 extern float setPointT;
@@ -131,11 +105,11 @@ void drawLabel( Gfx &gfx, float currentValue, float dataMin, float dataMax, int1
         y = PLOT_H - 3;
     }
 
-    // data is in milliVolts
+    // data is in degrees C
     if( xCenter == LEFT )
-        snprintf( buf, sizeof( buf ), "%.2fC", ntcTemperatureC( currentValue ) );
+        snprintf( buf, sizeof( buf ), "%.2fC", currentValue );
     else
-        snprintf( buf, sizeof( buf ), "%.3fC", ntcTemperatureC( currentValue ) );
+        snprintf( buf, sizeof( buf ), "%.3fC", currentValue );
 
     gfx.setTextColor( WHITE );
     gfx.setTextSize( textSize );
@@ -211,8 +185,8 @@ template <typename Gfx> void drawGraph( Gfx &gfx, int channel, int16_t PLOT_X, i
     // Serial.printf("currentValue: %f min: %f max: %f\n",currentValue,dataMin,dataMax);
 
     if( dataMin == dataMax ) {
-        dataMin -= 1.0f;
-        dataMax += 1.0f;
+        dataMin -= 0.1f;
+        dataMax += 0.1f;
     }
 
     gfx.maskClear();
@@ -223,10 +197,8 @@ template <typename Gfx> void drawGraph( Gfx &gfx, int channel, int16_t PLOT_X, i
    // draw more lines on large displays
    if( PLOT_H > 20 * 3 ) {
         // if the set point is in range display it, but without label
-        float setPointMV = ntcMilliVolts( setPointT );
-
-        if( setPointMV >= dataMin && setPointMV <= dataMax )
-            drawLabel( gfx, setPointMV, dataMin, dataMax, PLOT_X, PLOT_Y, PLOT_W, PLOT_H, BLUE, NOTEXT, NOTEXT );
+        if( setPointT >= dataMin && setPointT <= dataMax )
+            drawLabel( gfx, setPointT, dataMin, dataMax, PLOT_X, PLOT_Y, PLOT_W, PLOT_H, BLUE, NOTEXT, NOTEXT );
          
         // top and bottom lines
         drawLabel( gfx, dataMin, dataMin, dataMax, PLOT_X, PLOT_Y, PLOT_W, PLOT_H, BLUE, LEFT, BOTTOM );
@@ -281,8 +253,8 @@ void drawGraphUnlocked( Gfx &gfx, struct rbuf *rb, int16_t PLOT_X, int16_t PLOT_
     }
 
     if( dataMin == dataMax ) {
-        dataMin -= 1.0f;
-        dataMax += 1.0f;
+        dataMin -= 0.1f;
+        dataMax += 0.1f;
     }
 
     if( borderColor )
@@ -377,7 +349,7 @@ template <typename Gfx> void drawHeader( Gfx &gfx ) {
 
     uint16_t color;
     bool needsUpdate = false;
-    static unsigned long lastUpdateTime[4];
+    static unsigned long lastUpdateTime[NUM_COOLERS];
     unsigned long now = millis();
 
     // was going to allow changing a single indicator light, but I don't think the task
@@ -385,29 +357,13 @@ template <typename Gfx> void drawHeader( Gfx &gfx ) {
     // indcator lights.
     
     const int start = 0;
-    const int end = 4;
+    const int end = NUM_COOLERS;
 
     for( int i = start; i < end; i++ ) {
         color = powerSetting[i] ? COLOR_ON : COLOR_OFF;
 
-        switch( i ) {
-        case 0:
-            if( disableChan1 )
-                color = COLOR_DISABLE;
-            break;
-        case 1:
-            if( disableChan2 )
-                color = COLOR_DISABLE;
-            break;
-        case 2:
-            if( disableChan3 )
-                color = COLOR_DISABLE;
-            break;
-        case 3:
-            if( disableChan4 )
-                color = COLOR_DISABLE;
-            break;
-        }
+        if( disableChan[i] )
+            color = COLOR_DISABLE;
 
         gfx.fillRoundRect( xOffset + xSpacing * i + border / 2, 0, width, height, 3, color );
         gfx.drawRoundRect( xOffset + xSpacing * i + border / 2, 0, width, height, 3, WHITE );
@@ -420,13 +376,13 @@ template <typename Gfx> void drawHeader( Gfx &gfx ) {
     int chan;
 
     if( curChannel == -1 )
-        chan = 8;
+        chan = CH_TOWER;
     else
         chan = curChannel;
 
     char buf[32];
 
-    snprintf( buf, sizeof( buf ), "%s:%.3fC ", channelName(chan),ntcTemperatureC( adcValues[chan] ) );
+    snprintf( buf, sizeof( buf ), "%s:%.3fC ", channelName(chan),tempC[chan] );
 
     gfx.setTextColor( WHITE );
     gfx.setTextSize( 2 );
