@@ -110,6 +110,36 @@ Print both holders with the pocket up. The only overhang is the small bridge ove
 |---|---|---|
 | ![Hose-port slots](images/waterblock-200mm-ports.png) | ![Both holders](images/waterblock-200mm-parts.png) | ![Nut pockets](images/waterblock-200mm-nut-pockets.png) |
 
-## Thermistor reader
+## Controller and sub-projects
 
-The 8-channel thermistor monitor (ADS1256 and Wemos D1 mini) has moved to its own repository, [thermistor-reader](https://github.com/swalker2600/thermistor-reader).
+The cooler is run by the main controller in [`arduino/peliter-ai-v12`](arduino/peliter-ai-v12) (ESP32-S3). It reads the temperatures, drives the Peltiers and watches the fans, all over Wi-Fi, through these sub-projects. Each one has its own repository:
+
+| Project | What it does | Default IP |
+|---|---|---|
+| Main controller (this repository) | PID control, TFT display and web portal | `192.168.8.50` |
+| [thermistor-reader](https://github.com/swalker2600/thermistor-reader) | 8-channel thermistor monitor (ADS1256 and Wemos D1 mini) | `192.168.8.51` |
+| [pwm-switcher](https://github.com/swalker2600/pwm-switcher) | 5-channel MOSFET PWM switch that drives the Peltiers | `192.168.8.52` |
+| [fan-controller-4ch](https://github.com/swalker2600/fan-controller-4ch) | 4-channel 4-wire PWM fan controller with RPM readout, for the radiator fans | `192.168.8.53` |
+| [power-meter](https://github.com/swalker2600/power-meter) | Wi-Fi DC power meter (INA228) | `192.168.8.54` |
+
+All of them use gateway and DNS `192.168.8.1` on a `/24` network. To use other addresses, change `STATIC_IP` at the top of each sketch, or set `USE_STATIC_IP` to 0 for DHCP. If you move a sub-project, also change its address in the main controller (`READER_HOSTS`, `SWITCHER_HOST`, `FAN_HOST` and `POWER_HOST`).
+
+### Board settings for the main controller
+
+The main controller needs these settings in the Arduino IDE's **Tools** menu. The IDE doesn't save them with the sketch and sometimes resets them, so check them before every upload. With the wrong flash size or PSRAM setting the firmware builds and uploads, but it won't run.
+
+| Setting | Value |
+|---|---|
+| Board | **ESP32S3 Dev Module** (esp32 core by Espressif, 3.3.x) |
+| Flash Size | **8MB (64Mb)**. The controller is an ESP32-S3 N8R2 (8 MB flash, 2 MB quad PSRAM). Never the 4MB default. |
+| PSRAM | **QSPI PSRAM**. The R2 modules have quad PSRAM. *OPI PSRAM* or *Disabled* won't run. |
+| Partition Scheme | Anything. The sketch's own [`partitions.csv`](arduino/peliter-ai-v12/partitions.csv) is always used, and it fills the 8 MB flash exactly. |
+| Everything else | Leave at the defaults. |
+
+The same settings are saved in [`sketch.yaml`](arduino/peliter-ai-v12/sketch.yaml), which `arduino-cli` uses when you compile from the command line:
+
+```
+arduino-cli compile --upload -p /dev/ttyUSB0 arduino/peliter-ai-v12
+```
+
+Every sketch reads its Wi-Fi network from a `secrets.h` next to the sketch. Copy `secrets.h.example` to `secrets.h` and fill in `WIFI_SSID` and `WIFI_PASSWORD`. `secrets.h` is in `.gitignore`, so it is never committed.

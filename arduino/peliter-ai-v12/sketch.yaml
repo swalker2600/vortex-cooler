@@ -1,0 +1,5 @@
+# Board settings for arduino-cli. The Arduino IDE doesn't read this file; set
+# the same options in its Tools menu (see "Board settings" in the README).
+# The controller is an ESP32-S3 N8R2: 8 MB flash, 2 MB quad (QSPI) PSRAM.
+# partitions.csv in this folder is used whatever PartitionScheme says.
+default_fqbn: esp32:esp32:esp32s3:FlashSize=8M,PSRAM=enabled,PartitionScheme=custom

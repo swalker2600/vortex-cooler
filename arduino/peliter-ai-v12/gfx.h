@@ -316,14 +316,16 @@ void drawGraphUnlocked( Gfx &gfx, struct rbuf *rb, int16_t PLOT_X, int16_t PLOT_
 #define COLOR_ON BLUE
 #define COLOR_OFF BLACK
 #define COLOR_DISABLE GREY
+#define COLOR_NOLINK RGBto565( 255, 140, 0 ) // orange: the pwm-switcher isn't answering
 /*
-    We're not locking with a mutex for performance reasons.  We are called at
-    least once every pwm period so even if something gets out of sync it should
-    self correct.
+    We're not locking with a mutex for performance reasons.  The header task
+    wakes up at least every 2 seconds so even if something gets out of sync it
+    should self correct.
 
-    The softwarePWM task will notify the header task when any of the four outputs
-    changes.  We receive one notify for a change to the set, be it 1 or all 4, so
-    we need to redraw all four indicators each time we wake up.
+    The switchTask will notify the header task when the switcher reports a
+    change on any of the coolers, or stops/starts answering.  We receive one
+    notify for a change to the set, so we redraw every indicator each time we
+    wake up.  Each indicator fills up from the bottom with that cooler's duty.
 */
 
 extern const char *channelName( int chan );
@@ -338,8 +340,9 @@ template <typename Gfx> void drawHeader( Gfx &gfx ) {
     static unsigned long runCount;
     runCount++;
 
-    const int16_t xOffset = 136;
-    const int16_t xSpacing = 26;
+    // fit all the cooler indicators in the right side of the header
+    const int16_t xSpacing = min( 26, 104 / NUM_COOLERS );
+    const int16_t xOffset = TFT_WIDTH - xSpacing * NUM_COOLERS;
     const int16_t border = 2;
     const int16_t width = xSpacing - border;
     const int16_t height = 14;
@@ -347,7 +350,6 @@ template <typename Gfx> void drawHeader( Gfx &gfx ) {
     uint16_t textW, textH;
     int16_t textX, textY;
 
-    uint16_t color;
     bool needsUpdate = false;
     static unsigned long lastUpdateTime[NUM_COOLERS];
     unsigned long now = millis();
@@ -360,13 +362,24 @@ template <typename Gfx> void drawHeader( Gfx &gfx ) {
     const int end = NUM_COOLERS;
 
     for( int i = start; i < end; i++ ) {
-        color = powerSetting[i] ? COLOR_ON : COLOR_OFF;
+        const int16_t x = xOffset + xSpacing * i + border / 2;
 
-        if( disableChan[i] )
-            color = COLOR_DISABLE;
+        if( disableChan[i] ) {
+            gfx.fillRoundRect( x, 0, width, height, 3, COLOR_DISABLE );
+        } else {
+            gfx.fillRoundRect( x, 0, width, height, 3, COLOR_OFF );
 
-        gfx.fillRoundRect( xOffset + xSpacing * i + border / 2, 0, width, height, 3, color );
-        gfx.drawRoundRect( xOffset + xSpacing * i + border / 2, 0, width, height, 3, WHITE );
+            // fill from the bottom in proportion to the duty, at least one line when on
+            if( powerSetting[i] ) {
+                int16_t h = (int16_t)( ( height - 2 ) * constrain( (float)dutySetting[i], 0.0f, 100.0f ) / 100.0f + 0.5f );
+                if( h < 1 )
+                    h = 1;
+                gfx.fillRect( x + 1, height - 1 - h, width - 2, h, COLOR_ON );
+            }
+        }
+
+        // orange outline when the switcher isn't answering, the state shown may be stale
+        gfx.drawRoundRect( x, 0, width, height, 3, switcherOk ? WHITE : COLOR_NOLINK );
 
         lastUpdateTime[i] = now;
     }

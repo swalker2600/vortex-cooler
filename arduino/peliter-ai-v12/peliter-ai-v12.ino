@@ -78,6 +78,16 @@ GFXcanvas16 canvasHTML( 240, 240 );
 // Wi-Fi network: WIFI_SSID and WIFI_PASSWORD live in secrets.h, which git
 // ignores. Copy secrets.h.example to secrets.h and fill them in.
 #include "secrets.h"
+
+// Static IP. Set USE_STATIC_IP to 0 for DHCP.
+// Project address plan (192.168.8.x): main controller .50, thermistor reader .51,
+// pwm-switcher .52, fan controller .53, power meter .54.
+#define USE_STATIC_IP 1
+IPAddress STATIC_IP( 192, 168, 8, 50 );
+IPAddress STATIC_GATEWAY( 192, 168, 8, 1 );
+IPAddress STATIC_SUBNET( 255, 255, 255, 0 );
+IPAddress STATIC_DNS( 192, 168, 8, 1 );
+
 uint32_t lastWiFiAttemptMs = 0;
 bool httpServerStarted = false;
 constexpr uint32_t WIFI_RETRY_MS = 10000;
@@ -96,10 +106,13 @@ thankfully I had an R2 board.  Sometimes it better to be lucky than good.
 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 38=>43, 39, 40,
 41, 42, 43, 47, 48
 */
-// number of peltier coolers (mosfet switch channels). Everything that is per
-// cooler is sized from this, so add/remove pins in COOLER_PIN to match.
-const int NUM_COOLERS = 1;
-const int COOLER_PIN[NUM_COOLERS] = { 13 }; // 21, 13, 47, 48 };
+// number of peltier coolers. Everything that is per cooler is sized from this.
+// The coolers are switched by the 5 channel Wi-Fi pwm-switcher
+// (https://github.com/swalker2600/pwm-switcher), see "Remote power switch" below.
+// SWITCHER_CH says which switcher channel drives each cooler, so add/remove
+// entries there to match.
+const int NUM_COOLERS = 5;
+const int SWITCHER_CH[NUM_COOLERS] = { 0, 1, 2, 3, 4 }; // cooler C1-C5 -> switcher CH0-CH4
 
 // I used two displays, one for the gem menu GUI (sh1106) and one for
 // the graphs (color TFT ST7789)
@@ -136,16 +149,33 @@ const int COOLER_PIN[NUM_COOLERS] = { 13 }; // 21, 13, 47, 48 };
 // Temperature channels
 // ==================================================
 //
-// R0-R7 are the eight channels of the thermistor-reader board, read over
-// Wi-Fi, see "Remote temperatures" below. What each one measures:
+// T0-T7 are the eight channels of the thermistor-reader board, read over
+// Wi-Fi, see "Remote temperatures" below. There are two coolant loops:
+//
+//   Cold loop: cold tower bottom -> cold pump -> T4 -> Peltier cold blocks
+//              -> T5 -> top of the cold tower -> down the tower
+//   Hot loop:  hot tank -> hot pump -> T3 -> Peltier hot blocks -> T6
+//              -> radiator 1 -> T2 -> radiator 2 -> T7 -> back into the hot tank
+//
+// T0 and T1 sit inside the tower and the tank. The others are inline tees in
+// the hose between two parts, so each one reads the water flowing between
+// them. The short names are what the TFT and OLED show (two characters).
 
 const int numChannels = 8;
 
-const int CH_TOWER = 0; // R0 cold tower, the control/PID input
-const int CH_COLD = 5;  // R5 cold side of all four coolers (replaces C1-C4)
-const int CH_HOT = 6;   // R6 hot side of all four coolers (replaces H1-H4)
-const int CH_TANK = 7;  // R7 hot tank
-// R1-R4 are shown and graphed but not used by the control or safety code
+const int CH_TOWER = 0;    // T0 "CT" inside the cold tower, the control/PID input
+const int CH_HOT_TANK = 1; // T1 "HT" inside the hot reservoir/pump tank
+const int CH_RAD_MID = 2;  // T2 "RM" between radiator 1 and radiator 2
+const int CH_HOT_IN = 3;   // T3 "HI" hot pump -> Peltier hot blocks
+const int CH_COLD_IN = 4;  // T4 "CI" cold pump -> Peltier cold blocks
+const int CH_COLD_OUT = 5; // T5 "CO" Peltier cold blocks -> top of the tower
+const int CH_HOT_OUT = 6;  // T6 "HO" Peltier hot blocks -> radiator 1
+const int CH_RAD_OUT = 7;  // T7 "RO" radiator 2 -> hot tank
+// Only T0 drives the control. safetyCheck() watches T0, T1, T5, T6 and T7.
+
+// safetyCheck() turns every cooler off when a watched sensor reaches this.
+// It applies to all of them, the hot tank (T1) included.
+const float SAFETY_MAX_TEMP_C = 40.0;
 const int maxScale = 10;
 
 // main handles into graph data
@@ -200,7 +230,7 @@ U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2( U8G2_R0, U8X8_PIN_NONE );
 GEM_u8g2 menu( u8g2 );
 
 SelectOptionInt channelOptions[] = {
-    { "All", -1 }, { "CT", 0 }, { "HT", 1 }, { "R2", 2 }, { "R3", 3 }, { "R4", 4 }, { "R5", 5 }, { "R6", 6 }, { "R7", 7 },
+    { "All", -1 }, { "CT", 0 }, { "HT", 1 }, { "RM", 2 }, { "HI", 3 }, { "CI", 4 }, { "CO", 5 }, { "HO", 6 }, { "RO", 7 },
 };
 
 SelectOptionInt engineOptions[] = {
@@ -215,8 +245,13 @@ volatile float tempC[numChannels] = { NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN };
 
 volatile bool tempsReady = false;
 
-// the softwarePWM keeps these set to the currrent gpio pin state
+// switchTask keeps these set to what the pwm-switcher last confirmed:
+// powerSetting[] is true when a cooler is running (duty > 0) and
+// dutySetting[] is its duty in percent. switcherOk is false while the
+// switcher isn't answering, so the shown state may be out of date.
 volatile bool powerSetting[NUM_COOLERS] = {};
+volatile float dutySetting[NUM_COOLERS] = {};
+volatile bool switcherOk = false;
 
 /***************************/
 /* menu editable variables */
@@ -311,7 +346,7 @@ const uint16_t COLOR_PURPLE = 0x8010;
 // coolers off, so losing a reader or the Wi-Fi fails safe.
 
 // Readers, by IP address. Index into this list in SENSOR_MAP below.
-const char *READER_HOSTS[] = { "192.168.8.50" };
+const char *READER_HOSTS[] = { "192.168.8.51" };
 const int numReaders = sizeof( READER_HOSTS ) / sizeof( READER_HOSTS[0] );
 
 // Where each controller channel comes from: { reader index, reader channel 0-7 }.
@@ -322,8 +357,8 @@ struct TempSource {
 };
 
 const TempSource SENSOR_MAP[numChannels] = {
-    { 0, 0 }, { 0, 1 }, { 0, 2 }, { 0, 3 }, // R0-R3
-    { 0, 4 }, { 0, 5 }, { 0, 6 }, { 0, 7 }, // R4-R7
+    { 0, 0 }, { 0, 1 }, { 0, 2 }, { 0, 3 }, // T0-T3
+    { 0, 4 }, { 0, 5 }, { 0, 6 }, { 0, 7 }, // T4-T7
 };
 
 // A reading older than this is treated as missing
@@ -386,7 +421,7 @@ bool pollReader( int reader ) {
     filter["channels"][0]["status"] = true;
     filter["channels"][0]["age_ms"] = true;
 
-    StaticJsonDocument<1536> doc;
+    StaticJsonDocument<1500> doc;  // 2x bigger than expected size
     DeserializationError err = deserializeJson( doc, body, DeserializationOption::Filter( filter ) );
 
     if( err ) {
@@ -436,17 +471,264 @@ bool allTempsSeen() {
     return true;
 }
 
+// ==================================================
+// Radiator fans (fan-controller-4ch)
+// ==================================================
+//
+// The four radiator fans are run by the 4 channel fan-controller
+// (https://github.com/swalker2600/fan-controller-4ch). It has its own web page
+// and serves {"fans":[{"rpm":..,"duty":..},..]} at http://<fan controller>/status.
+// fanTask() polls it every FAN_POLL_MS so the web portal's diagram can show
+// the fan speeds. This is display only; nothing here sets the fan speeds.
+//
+// Fans 1 and 2 (channels 0, 1) are on radiator 1, fans 3 and 4 (2, 3) on
+// radiator 2.
+//
+// The fan controller's static IP address. Leave it "" to turn the polling off.
+
+const char *FAN_HOST = "192.168.8.53";
+
+const int NUM_FANS = 4;
+const uint32_t FAN_POLL_MS = 2000;
+const uint16_t FAN_TIMEOUT_MS = 1500;
+// a reading older than this is shown as missing
+const uint32_t FAN_STALE_MS = 10000;
+
+volatile int32_t fanRpm[NUM_FANS] = { -1, -1, -1, -1 }; // -1 = unknown
+volatile int16_t fanDuty[NUM_FANS] = { -1, -1, -1, -1 };
+volatile uint32_t fanUpdatedMs = 0; // millis() of the last good poll, 0 = never
+uint32_t fanFailCount = 0;
+
+// Fetch the fan controller's /status into fanRpm[] and fanDuty[].
+bool pollFans() {
+    WiFiClient client;
+    HTTPClient http;
+    const bool logIt = fanFailCount < 3 || fanFailCount % 30 == 0;
+
+    String url = String( "http://" ) + FAN_HOST + "/status";
+
+    http.setConnectTimeout( FAN_TIMEOUT_MS );
+    http.setTimeout( FAN_TIMEOUT_MS );
+    http.setReuse( false );
+
+    if( !http.begin( client, url ) ) {
+        if( logIt )
+            rlog.printf( "fans %s: bad URL %s\n", FAN_HOST, url.c_str() );
+        return false;
+    }
+
+    int code = http.GET();
+    if( code != HTTP_CODE_OK ) {
+        if( logIt )
+            rlog.printf( "fans %s: GET failed: %d %s\n", FAN_HOST, code,
+                         code < 0 ? HTTPClient::errorToString( code ).c_str() : "HTTP status" );
+        http.end();
+        return false;
+    }
+
+    String body = http.getString();
+    http.end();
+
+    StaticJsonDocument<128> filter;
+    filter["fans"][0]["rpm"] = true;
+    filter["fans"][0]["duty"] = true;
+
+    StaticJsonDocument<512> doc;
+    DeserializationError err = deserializeJson( doc, body, DeserializationOption::Filter( filter ) );
+    JsonArray fans = doc["fans"].as<JsonArray>();
+
+    if( err || fans.size() == 0 ) {
+        if( logIt )
+            rlog.printf( "fans %s: bad reply (%u bytes): %s\n", FAN_HOST, body.length(), err ? err.c_str() : "no fans" );
+        return false;
+    }
+
+    int i = 0;
+    for( JsonObject f : fans ) {
+        if( i >= NUM_FANS )
+            break;
+        fanRpm[i] = f["rpm"] | -1L;
+        fanDuty[i] = f["duty"] | -1;
+        i++;
+    }
+    fanUpdatedMs = millis();
+
+    return true;
+}
+
+void fanTask( void *param ) {
+    (void)param;
+
+    for( ;; ) {
+        if( WiFi.status() == WL_CONNECTED ) {
+            if( pollFans() ) {
+                if( fanFailCount >= 3 )
+                    rlog.printf( "fans %s is back\n", FAN_HOST );
+                fanFailCount = 0;
+            } else if( ++fanFailCount == 3 ) {
+                rlog.printf( "fans %s is not answering\n", FAN_HOST );
+            }
+        }
+        vTaskDelay( pdMS_TO_TICKS( FAN_POLL_MS ) );
+    }
+}
+
+void setupFanTask() {
+    if( FAN_HOST[0] == '\0' ) {
+        rlog.println( "FAN_HOST not set, not polling the fan controller" );
+        return;
+    }
+
+    if( xTaskCreate( fanTask, "fanTask", 6144, nullptr, 1, nullptr ) != pdPASS )
+        rlog.println( "Could not create fan task" );
+}
+
+// ==================================================
+// Power meter (power-meter)
+// ==================================================
+//
+// The Peltier supply goes through the Wi-Fi power meter
+// (https://github.com/swalker2600/power-meter), which serves
+// {"voltage":..,"current":..,"power":..,..} at http://<meter>/api/power.
+// powerTask() polls it every POWER_POLL_MS for the web portal's diagram.
+// Display only. Leave POWER_HOST "" to turn the polling off.
+
+const char *POWER_HOST = "192.168.8.54";
+
+const uint32_t POWER_POLL_MS = 2000;
+const uint16_t POWER_TIMEOUT_MS = 1500;
+// a reading older than this is shown as missing
+const uint32_t POWER_STALE_MS = 10000;
+
+volatile float powerVolts = NAN;
+volatile float powerAmps = NAN;
+volatile float powerWatts = NAN;
+volatile uint32_t powerUpdatedMs = 0; // millis() of the last good poll, 0 = never
+uint32_t powerFailCount = 0;
+// why the last poll failed, shown on the web page ("" after a good poll)
+char powerError[48] = "";
+
+// Fetch the power meter's /api/power into powerVolts, powerAmps and powerWatts.
+bool pollPower() {
+    WiFiClient client;
+    HTTPClient http;
+    const bool logIt = powerFailCount < 3 || powerFailCount % 30 == 0;
+
+    String url = String( "http://" ) + POWER_HOST + "/api/power";
+
+    http.setConnectTimeout( POWER_TIMEOUT_MS );
+    http.setTimeout( POWER_TIMEOUT_MS );
+    http.setReuse( false );
+
+    if( !http.begin( client, url ) ) {
+        if( logIt )
+            rlog.printf( "power %s: bad URL %s\n", POWER_HOST, url.c_str() );
+        snprintf( powerError, sizeof( powerError ), "bad URL" );
+        return false;
+    }
+
+    int code = http.GET();
+    if( code != HTTP_CODE_OK ) {
+        if( logIt )
+            rlog.printf( "power %s: GET failed: %d %s\n", POWER_HOST, code,
+                         code < 0 ? HTTPClient::errorToString( code ).c_str() : "HTTP status" );
+        if( code == 404 )
+            snprintf( powerError, sizeof( powerError ), "no /api/power (reflash meter)" );
+        else if( code < 0 )
+            snprintf( powerError, sizeof( powerError ), "%s", HTTPClient::errorToString( code ).c_str() );
+        else
+            snprintf( powerError, sizeof( powerError ), "HTTP %d", code );
+        http.end();
+        return false;
+    }
+
+    String body = http.getString();
+    http.end();
+
+    StaticJsonDocument<256> doc;
+    DeserializationError err = deserializeJson( doc, body );
+
+    if( err || doc["voltage"].isNull() || doc["current"].isNull() ) {
+        if( logIt )
+            rlog.printf( "power %s: bad reply (%u bytes): %s\n", POWER_HOST, body.length(), err ? err.c_str() : "no readings" );
+        snprintf( powerError, sizeof( powerError ), "bad reply" );
+        return false;
+    }
+
+    powerVolts = doc["voltage"].as<float>();
+    powerAmps = doc["current"].as<float>();
+    powerWatts = doc["power"] | ( powerVolts * powerAmps );
+    powerUpdatedMs = millis();
+    powerError[0] = '\0';
+
+    return true;
+}
+
+void powerTask( void *param ) {
+    (void)param;
+
+    for( ;; ) {
+        if( WiFi.status() == WL_CONNECTED ) {
+            if( pollPower() ) {
+                if( powerFailCount >= 3 )
+                    rlog.printf( "power %s is back\n", POWER_HOST );
+                powerFailCount = 0;
+            } else if( ++powerFailCount == 3 ) {
+                rlog.printf( "power %s is not answering\n", POWER_HOST );
+            }
+        }
+        vTaskDelay( pdMS_TO_TICKS( POWER_POLL_MS ) );
+    }
+}
+
+void setupPowerTask() {
+    if( POWER_HOST[0] == '\0' ) {
+        rlog.println( "POWER_HOST not set, not polling the power meter" );
+        return;
+    }
+
+    if( xTaskCreate( powerTask, "powerTask", 6144, nullptr, 1, nullptr ) != pdPASS )
+        rlog.println( "Could not create power task" );
+}
+
 /******************/
 /* FreeRTOS tasks */
 /******************/
-// softpwm settings
 
-// returns the duty for a given percent and max duty
-#define DUTY( percent, maxduty ) (int)( percent * (float)maxduty / 100.0f )
+// ==================================================
+// Remote power switch (pwm-switcher)
+// ==================================================
+//
+// The coolers are switched by a pwm-switcher board on the network
+// (https://github.com/swalker2600/pwm-switcher): a D1 mini with five
+// IRLB8721 MOSFETs that does its own hardware PWM at 1 kHz. This firmware
+// no longer switches any pins itself. switchTask() works out the duty for
+// each cooler (curDutyPercent, or 0 if the cooler is disabled) and sends it
+// with one request, http://<switcher>/api/set?d0=..&d1=..
+//
+// The settings are sent again whenever they change, and every
+// SWITCHER_REFRESH_MS even when they don't. Set FAILSAFE_TIMEOUT_S on the
+// switcher to a few times that (10 s is good), so the switcher turns the
+// coolers off by itself if this controller crashes or the Wi-Fi drops. The
+// controller can't turn anything off when it can't reach the switcher.
 
-const uint32_t periodMs = 2000;
-const uint32_t maxDuty = periodMs / portTICK_PERIOD_MS; // actual number of real duty levels
-const uint32_t dutyStep = maxDuty / NUM_COOLERS;
+const char *SWITCHER_HOST = "192.168.8.52";
+
+// resend the settings at least this often, as a keepalive for the switcher's failsafe
+const uint32_t SWITCHER_REFRESH_MS = 2000;
+
+// HTTP connect and read timeout. The switcher answers in a few ms on a good link.
+const uint16_t SWITCHER_TIMEOUT_MS = 1500;
+
+// how long to wait before trying again after a failed request
+const uint32_t SWITCHER_RETRY_MS = 1000;
+
+// Maximum time between checks of isDisabled(). Choose this to suit your safety needs.
+const uint32_t maxSafetyPollMs = 500;
+
+// set by handleControl() once the engines and safetyCheck() have run. Until
+// then switchTask() sends 0 % to every cooler.
+volatile bool controlStarted = false;
 
 bool disableChannel[NUM_COOLERS] = {};
 
@@ -466,76 +748,145 @@ bool isDisabled( int chan ) {
     return false;
 }
 
-// Maximum time between checks of isDisabled(). Choose this to suit your safety needs.
-const uint32_t maxSafetyPollMs = 1000;
+uint32_t switcherFailCount = 0;
 
-const uint32_t switchOffDelayMs = 7;
+// Send one duty per cooler to the switcher. On success, copies what the
+// switcher reports back into dutySetting[] and powerSetting[] and returns true.
+bool sendSwitcher( const float *duty ) {
+    WiFiClient client;
+    HTTPClient http;
+    const uint32_t t0 = millis();
+    // log the first few failures in a row, then every 30th
+    const bool logIt = switcherFailCount < 3 || switcherFailCount % 30 == 0;
 
-/*
-switchTask handles the software PWM.
-Relies on external variables:
-    curDutyPercent, maxDuty, COOLER_PIN, switchMutex, powerMutex,
-    powerSetting, isDisabled(), DUTY(), and rlog.
-*/
-void switchTask( void *parameter ) {
-    // physical outputs
-    int outputs[NUM_COOLERS];
-    uint32_t duty = 0;
+    String url = String( "http://" ) + SWITCHER_HOST + "/api/set?";
+    for( int i = 0; i < NUM_COOLERS; i++ ) {
+        char part[20];
+        snprintf( part, sizeof( part ), "%sd%d=%.2f", i ? "&" : "", SWITCHER_CH[i], duty[i] );
+        url += part;
+    }
+
+    http.setConnectTimeout( SWITCHER_TIMEOUT_MS );
+    http.setTimeout( SWITCHER_TIMEOUT_MS );
+    http.setReuse( false );
+
+    if( !http.begin( client, url ) ) {
+        if( logIt )
+            rlog.printf( "switcher %s: bad URL %s\n", SWITCHER_HOST, url.c_str() );
+        return false;
+    }
+
+    int code = http.GET();
+    if( code != HTTP_CODE_OK ) {
+        if( logIt )
+            rlog.printf( "switcher %s: set failed after %lums: %d %s\n", SWITCHER_HOST, (unsigned long)( millis() - t0 ), code,
+                         code < 0 ? HTTPClient::errorToString( code ).c_str() : "HTTP status" );
+        http.end();
+        return false;
+    }
+
+    String body = http.getString();
+    http.end();
+
+    // the reply is the same JSON as /api/state, only keep the duties
+    StaticJsonDocument<128> filter;
+    filter["channels"][0]["ch"] = true;
+    filter["channels"][0]["duty"] = true;
+
+    StaticJsonDocument<768> doc;
+    DeserializationError err = deserializeJson( doc, body, DeserializationOption::Filter( filter ) );
+
+    if( err || doc["channels"].as<JsonArray>().size() == 0 ) {
+        if( logIt )
+            rlog.printf( "switcher %s: bad reply (%u bytes): %s\n", SWITCHER_HOST, body.length(), err ? err.c_str() : "no channels" );
+        return false;
+    }
+
     bool changed = false;
 
+    for( JsonObject c : doc["channels"].as<JsonArray>() ) {
+        const int ch = c["ch"] | -1;
+        const float d = c["duty"] | -1.0f;
+
+        for( int i = 0; i < NUM_COOLERS; i++ ) {
+            if( SWITCHER_CH[i] != ch || d < 0.0f )
+                continue;
+
+            if( fabsf( d - duty[i] ) > 0.01f )
+                rlog.printf( "switcher %s: C%d asked for %.2f%%, switcher has %.2f%%\n", SWITCHER_HOST, i + 1, duty[i], d );
+
+            if( ( d > 0.0f ) != powerSetting[i] || d != dutySetting[i] )
+                changed = true;
+
+            dutySetting[i] = d;
+            powerSetting[i] = d > 0.0f;
+        }
+    }
+
+    if( changed )
+        notifyHeaderTask();
+
+    return true;
+}
+
+/*
+switchTask sends the cooler duties to the pwm-switcher.
+Relies on external variables:
+    curDutyPercent, controlStarted, switchMutex, isDisabled(), and rlog.
+*/
+void switchTask( void *parameter ) {
+    float target[NUM_COOLERS] = {};
+    float lastSent[NUM_COOLERS];
+    uint32_t lastSendMs = 0;
+    bool haveSent = false;
+
     for( ;; ) {
+        uint32_t waitMs = maxSafetyPollMs;
+
         if( xSemaphoreTake( switchMutex, pdMS_TO_TICKS( 20 ) ) == pdTRUE ) {
-          //  float scaledPercent = ( curDutyPercent > 0.0f ) ? 60.0f + 0.40f * curDutyPercent : 0.0f;
-
-          //  duty = DUTY( scaledPercent, maxDuty );
-          	duty = DUTY( curDutyPercent, maxDuty );
-            
-          	for( int i = 0; i < NUM_COOLERS; i++ ) {
-                if( isDisabled( i ) ) {
-                    outputs[i] = LOW;
-                } else {
-                    outputs[i] = softwarePwm( duty, periodMs, ( periodMs / NUM_COOLERS ) * i );
-                }
-
-                digitalWrite( COOLER_PIN[i], outputs[i] );
-            }
-
-            // Update the shared state atomically as one batch.
-
-            // FIXME: testing not using a mutex.  These are just indicators, if they get
-            // out of sync it really shouldn't matter...
-            // if( xSemaphoreTake( powerMutex, pdMS_TO_TICKS( 20 ) ) == pdTRUE ) {
-
             for( int i = 0; i < NUM_COOLERS; i++ ) {
-                if( outputs[i] != powerSetting[i] )
-                    changed = true;
-
-                powerSetting[i] = outputs[i];
+                if( !controlStarted || isDisabled( i ) )
+                    target[i] = 0.0f;
+                else
+                    target[i] = constrain( curDutyPercent, 0.0f, 100.0f );
             }
-
-            //     xSemaphoreGive( powerMutex );
-            // } else {
-            //     rlog.println( "switchTask: took too long to get powerMutex" );
-            //}
-
             xSemaphoreGive( switchMutex );
 
-            if( changed )
-                notifyHeaderTask();
+            bool differs = !haveSent;
+            for( int i = 0; i < NUM_COOLERS && !differs; i++ )
+                differs = fabsf( target[i] - lastSent[i] ) >= 0.005f;
+
+            if( differs || !switcherOk || millis() - lastSendMs >= SWITCHER_REFRESH_MS ) {
+                if( WiFi.status() != WL_CONNECTED ) {
+                    if( switcherOk )
+                        rlog.println( "switcher: Wi-Fi down, can't reach the switcher" );
+                    switcherOk = false;
+                    waitMs = SWITCHER_RETRY_MS;
+                } else if( sendSwitcher( target ) ) {
+                    if( switcherFailCount >= 3 )
+                        rlog.printf( "switcher %s is back\n", SWITCHER_HOST );
+                    switcherFailCount = 0;
+                    if( !switcherOk )
+                        notifyHeaderTask();
+                    switcherOk = true;
+                    memcpy( lastSent, target, sizeof( lastSent ) );
+                    haveSent = true;
+                    lastSendMs = millis();
+                } else {
+                    if( ++switcherFailCount == 3 )
+                        rlog.printf( "switcher %s is not answering\n", SWITCHER_HOST );
+                    if( switcherOk )
+                        notifyHeaderTask();
+                    switcherOk = false;
+                    waitMs = SWITCHER_RETRY_MS;
+                }
+            }
         } else {
             rlog.println( "switchTask: took too long to get switchMutex" );
         }
 
-        uint32_t waitMs = msUntilNextPwmEdge( duty );
-
-        if( waitMs == UINT32_MAX || waitMs > maxSafetyPollMs )
-            waitMs = maxSafetyPollMs;
-
-        TickType_t waitTicks = pdMS_TO_TICKS( waitMs );
-        if( waitTicks == 0 )
-            waitTicks = 1;
-
-        ulTaskNotifyTake( pdTRUE, waitTicks );
+        // Wakes on timeout or when notifySwitchTask() is called.
+        ulTaskNotifyTake( pdTRUE, pdMS_TO_TICKS( waitMs ) );
     }
 }
 
@@ -543,23 +894,16 @@ void switchTask( void *parameter ) {
 TaskHandle_t switchTaskHandle = nullptr;
 
 void setupSwitchTask() {
-    for( int i = 0; i < NUM_COOLERS; ++i ) {
-        pinMode( COOLER_PIN[i], OUTPUT );
-        digitalWrite( COOLER_PIN[i], LOW );
-    }
-
     BaseType_t result = xTaskCreate( switchTask, "switchTask",
-                                     4096, // stack size; adjust if needed
+                                     8192, // stack size, HTTPClient and JSON need room
                                      nullptr,
-                                     6, // task priority
+                                     2, // task priority
                                      &switchTaskHandle );
 
     if( result != pdPASS ) {
         switchTaskHandle = nullptr;
         rlog.println( "Failed to create switchTask" );
     }
-
-    rlog.printf( "maxDuty: %lu tick: %lums\n", maxDuty, (unsigned long)portTICK_PERIOD_MS );
 }
 
 // Call this after changing curDutyPercent or a switch's disabled state.
@@ -684,7 +1028,7 @@ void graphTask( void *parameter ) {
             // -1 == all channels
             if( curChannel == -1 ) {
                 if( xSemaphoreTake( displayMutex, pdMS_TO_TICKS( 200 ) ) == pdTRUE ) {
-                    // R0-R3 in the left column, R4-R7 in the right
+                    // T0-T3 in the left column, T4-T7 in the right
                     for( int chan = 0; chan < 4; chan++ )
                         drawGraph( tft, chan, 1, ySpacing * chan + headerHeight, graphWidth, graphHeight, channelColor( chan ) );
 
@@ -878,7 +1222,7 @@ void drawAdcDisplay() {
     if( logNow ) {
         Serial.println();
         Serial.printf( "using scale: %d - %lu\n", scale, millis() );
-        Serial.printf( "Cold - hot (R5 - R6): %7.3f\n", tempC[CH_COLD] - tempC[CH_HOT] );
+        Serial.printf( "Peltier cold out - hot out (T5 - T6): %7.3f\n", tempC[CH_COLD_OUT] - tempC[CH_HOT_OUT] );
         Serial.printf( "\nTower 60 Second Slope: %0.6f C/M  duty: %6.3f%%\n", slope * 60.0, curDutyPercent );
         Serial.println( "=====\n" );
 
@@ -1178,11 +1522,11 @@ void loadGraphs() {
 
 // export the gem channel names for use outside of gem
 
-// TFT color for a channel: blue for the cold side, red for the hot side
+// TFT color for a channel: blue for the cold loop, red for the hot loop
 uint16_t channelColor( int chan ) {
-    if( chan == CH_TOWER || chan == CH_COLD )
+    if( chan == CH_TOWER || chan == CH_COLD_IN || chan == CH_COLD_OUT )
         return BLUE;
-    if( chan == CH_HOT || chan == CH_TANK )
+    if( chan >= 0 && chan < numChannels )
         return RED;
     return WHITE;
 }
@@ -1428,10 +1772,121 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
     @media (max-width: 800px) {
       .group { grid-template-columns: 1fr; }
     }
+
+    /* coolant loop diagram */
+    #loops { margin: 1rem 0; padding: 8px; }
+    #loops svg { display: block; width: 100%; height: auto; }
+    #loops .pipe { fill: none; stroke-width: 7; stroke-linejoin: round; stroke-linecap: round; }
+    #loops .flow { fill: none; stroke-width: 3; stroke-dasharray: 4 16; stroke: #ffffffaa;
+                   animation: flow 1.2s linear infinite; }
+    @keyframes flow { to { stroke-dashoffset: -20; } }
+    #loops .cold { stroke: #3d8bfd; }
+    #loops .hot  { stroke: #e5484d; }
+    #loops .part { fill: #24313f; stroke: #5b6b7d; stroke-width: 2; }
+    #loops .partLabel { fill: #a9b7c6; font-size: 15px; text-anchor: middle; }
+    #loops .tag rect { fill: #10151c; stroke-width: 2; }
+    #loops .tag.cold rect { stroke: #3d8bfd; }
+    #loops .tag.hot rect  { stroke: #e5484d; }
+    #loops .tag text { fill: #edf2f7; font-size: 15px; text-anchor: middle; dominant-baseline: middle; }
+    #loops .tag .id { fill: #a9b7c6; font-size: 12px; }
+    #loops .tag.stale text { fill: #f0a020; }
+    #loops .tee { stroke: #10151c; stroke-width: 2; }
+    #loops .tee.cold { fill: #3d8bfd; } #loops .tee.hot { fill: #e5484d; }
+    #loops .fan circle { fill: #10151c; stroke: #5b6b7d; stroke-width: 2; }
+    #loops .fan .blade { fill: #5b6b7d; transform-box: fill-box; transform-origin: center; }
+    #loops .fan.spin .blade { animation: spin 1s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #loops .fan text { fill: #edf2f7; font-size: 14px; text-anchor: middle; dominant-baseline: middle; }
+    #loops .fan .small { fill: #a9b7c6; font-size: 11px; }
+    #boards { display: flex; flex-wrap: wrap; gap: .5rem; margin: .4rem 0 .8rem; }
+    #boards a { color: #edf2f7; text-decoration: none; padding: .35rem .7rem;
+                background: #1b2530; border: 1px solid #344252; border-radius: .4rem; }
+    #boards a:hover { border-color: #5b8bd0; }
+    #loops a { cursor: pointer; }
+    #loops .powerVal { fill: #edf2f7; font-size: 20px; text-anchor: middle; }
+    #loops .powerVal.big { font-size: 24px; font-weight: 600; fill: #f0c040; }
+    #loops .powerVal.stale { fill: #f0a020; font-size: 15px; }
+    #loopStats { display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; justify-content: center; margin-top: .4rem; }
+    #loopStats b { font-weight: 600; }
   </style>
 </head>
 <body>
   <h1>Vortex Cooler</h1>
+  <nav id="boards"></nav>
+
+  <section id="loops" class="card">
+    <svg viewBox="0 0 1000 600" role="img" aria-label="Coolant loops with live temperatures">
+      <!-- pipes: drawn first so parts and tags sit on top -->
+      <!-- cold: tower bottom -> cold pump -> T4 -> Peltier cold in -->
+      <path id="pColdIn" class="pipe cold" d="M100 470 V530 H440 V420"/>
+      <!-- cold: Peltier cold out -> T5 -> tower top -->
+      <path id="pColdOut" class="pipe cold" d="M440 170 V40 H100 V90"/>
+      <!-- hot: Peltier hot out -> T6 -> radiator 1 top -->
+      <path id="pHotOut" class="pipe hot" d="M520 170 V40 H660 V90"/>
+      <!-- hot: radiator 1 bottom -> T2 -> radiator 2 bottom -->
+      <path id="pRadMid" class="pipe hot" d="M660 450 V490 H820 V450"/>
+      <!-- hot: radiator 2 top -> T7 -> hot tank -->
+      <path id="pRadOut" class="pipe hot" d="M820 90 V40 H940 V320"/>
+      <!-- hot: tank -> hot pump -> T3 -> Peltier hot in -->
+      <path id="pHotIn" class="pipe hot" d="M940 470 V560 H520 V420"/>
+      <g>
+        <use href="#pColdIn" class="flow"/><use href="#pColdOut" class="flow"/>
+        <use href="#pHotOut" class="flow"/><use href="#pRadMid" class="flow"/>
+        <use href="#pRadOut" class="flow"/><use href="#pHotIn" class="flow"/>
+      </g>
+
+      <!-- cold tower -->
+      <rect class="part" x="40" y="90" width="120" height="380" rx="14"/>
+      <text class="partLabel" x="100" y="120">Cold tower</text>
+
+      <!-- Peltier blocks -->
+      <g id="peltier">
+      <title>Peltier coolers (PWM switcher)</title>
+      <rect class="part" x="400" y="170" width="160" height="250" rx="8"/>
+      <rect x="404" y="174" width="76" height="242" rx="5" fill="#3d8bfd33"/>
+      <rect x="480" y="174" width="76" height="242" rx="5" fill="#e5484d33"/>
+      <text class="partLabel" x="480" y="282">Peltier</text>
+      <text class="partLabel" x="480" y="302">blocks</text>
+      <text class="partLabel" x="442" y="400" style="font-size:13px">cold</text>
+      <text class="partLabel" x="518" y="400" style="font-size:13px">hot</text>
+      </g>
+
+      <!-- radiators -->
+      <rect class="part" x="610" y="90" width="100" height="360" rx="6"/>
+      <text class="partLabel" x="660" y="118">Radiator 1</text>
+      <rect class="part" x="770" y="90" width="100" height="360" rx="6"/>
+      <text class="partLabel" x="820" y="118">Radiator 2</text>
+
+      <!-- hot tank -->
+      <rect class="part" x="890" y="320" width="100" height="150" rx="10"/>
+      <text class="partLabel" x="940" y="345">Hot tank</text>
+
+      <!-- pumps -->
+      <g><circle class="part" cx="210" cy="530" r="22"/><text class="partLabel" x="210" y="535">P</text>
+         <text class="partLabel" x="210" y="590">Cold pump</text></g>
+      <g><circle class="part" cx="820" cy="560" r="22"/><text class="partLabel" x="820" y="565">P</text>
+         <text class="partLabel" x="820" y="598">Hot pump</text></g>
+
+      <!-- Peltier supply from the power meter -->
+      <g id="power">
+        <title>Peltier supply (power meter)</title>
+        <rect class="part" x="215" y="200" width="160" height="190" rx="8"/>
+        <text class="partLabel" x="295" y="227">Peltier power</text>
+        <text id="pwrV" class="powerVal" x="295" y="260">--</text>
+        <text id="pwrA" class="powerVal" x="295" y="292">--</text>
+        <text id="pwrW" class="powerVal big" x="295" y="328">--</text>
+        <text id="pwrDuty" class="powerVal" x="295" y="368" style="font-size:16px">--</text>
+        <text id="pwrErr" class="partLabel" x="295" y="410" style="font-size:12px;fill:#f0a020"></text>
+        <path d="M375 290 H398" stroke="#5b6b7d" stroke-width="2" stroke-dasharray="4 4"/>
+      </g>
+
+      <!-- fans, filled in by script -->
+      <g id="fans"></g>
+      <!-- sensor tags, filled in by script -->
+      <g id="tags"></g>
+    </svg>
+    <div id="loopStats"></div>
+  </section>
 
   <section class="settings">
     <label>Displayed channel
@@ -1482,17 +1937,26 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
         <div id="towerGraph"></div>
         <div id="tankGraph"></div>
       </div>
-      <h2>Other sensors</h2>
+      <h2>Radiators</h2>
       <div class="group">
-        <div id="otherGraphsA"></div>
-        <div id="otherGraphsB"></div>
+        <div id="radGraphsA"></div>
+        <div id="radGraphsB"></div>
       </div>
     </div>
     <div id="singleGraph"></div>
   </section>
 
 <script>
-  const names = ['R0 Tower','R1','R2','R3','R4','R5 Cold','R6 Hot','R7 Tank'];
+  const names = [
+    'T0 Cold tower',
+    'T1 Hot tank',
+    'T2 Between radiators',
+    'T3 Hot in (pump \u2192 Peltier)',
+    'T4 Cold in (pump \u2192 Peltier)',
+    'T5 Cold out (Peltier \u2192 tower)',
+    'T6 Hot out (Peltier \u2192 radiator 1)',
+    'T7 Radiator out (\u2192 tank)'
+  ];
   const $ = id => document.getElementById(id);
 
   const channelSelect = $('curChannel');
@@ -1522,16 +1986,39 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
   }
   }
 
-  function renderPowerSettings(values) {
+  // values = powerSetting[], duties = dutySetting[], ok = switcherOk
+  function renderPowerSettings(values, duties, ok) {
+    renderDuty(duties, ok);
     if (!Array.isArray(values)) return;
 
     values.forEach((value, i) => {
       const on = Boolean(value);
       const el = $('power' + i);
+      if (!el) return;
       el.classList.toggle('on', on);
       el.classList.toggle('off', !on);
-      el.textContent = `Power C${i + 1}: ${on ? 'on' : 'off'}`;
+      const duty = Array.isArray(duties) && typeof duties[i] === 'number'
+        ? ` ${duties[i].toFixed(1)}%` : '';
+      el.textContent = `Power C${i + 1}: ${on ? 'on' : 'off'}${duty}` +
+        (ok === false ? ' (switcher not answering)' : '');
     });
+  }
+
+  // duty in the diagram's Peltier power box: one value when every cooler
+  // runs at the same duty, otherwise the average
+  function renderDuty(duties, ok) {
+    const el = $('pwrDuty');
+    if (!el) return;
+    const d = Array.isArray(duties) ? duties.filter(x => typeof x === 'number') : [];
+    if (!d.length || ok === false) {
+      el.textContent = 'Duty --';
+      return;
+    }
+    const same = d.every(x => Math.abs(x - d[0]) < 0.05);
+    const avg = d.reduce((a, b) => a + b, 0) / d.length;
+    el.textContent = 'Duty ' + avg.toFixed(1) + ' %' + (same ? '' : ' avg');
+    el.parentNode.querySelector('title').textContent =
+      'Peltier supply (power meter). Duty per cooler: ' + d.map(x => x.toFixed(1) + ' %').join(', ');
   }
 
   function makeCard(ch) {
@@ -1544,12 +2031,160 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
     return card;
   }
 
-  $('coldGraphs').appendChild(makeCard(5));
-  $('hotGraphs').appendChild(makeCard(6));
+  [4,5].forEach(ch => $('coldGraphs').appendChild(makeCard(ch)));
+  [3,6].forEach(ch => $('hotGraphs').appendChild(makeCard(ch)));
   $('towerGraph').appendChild(makeCard(0));
-  $('tankGraph').appendChild(makeCard(7));
-  [1,2].forEach(ch => $('otherGraphsA').appendChild(makeCard(ch)));
-  [3,4].forEach(ch => $('otherGraphsB').appendChild(makeCard(ch)));
+  $('tankGraph').appendChild(makeCard(1));
+  $('radGraphsA').appendChild(makeCard(2));
+  $('radGraphsB').appendChild(makeCard(7));
+
+  // ---- coolant loop diagram ----
+  const SVGNS = 'http://www.w3.org/2000/svg';
+  function svgEl(tag, attrs, parent) {
+    const el = document.createElementNS(SVGNS, tag);
+    for (const k in attrs) el.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(el);
+    return el;
+  }
+
+  // where each sensor is drawn: tee = dot on the pipe (or inside a part for
+  // T0/T1), tag = centre of the reading box
+  const sensors = [
+    {ch: 0, loop: 'cold', tee: [100, 290], tag: [100, 230], inside: true},
+    {ch: 1, loop: 'hot',  tee: [940, 400], tag: [940, 410], inside: true},
+    {ch: 2, loop: 'hot',  tee: [740, 490], tag: [740, 525]},
+    {ch: 3, loop: 'hot',  tee: [600, 560], tag: [600, 525]},
+    {ch: 4, loop: 'cold', tee: [330, 530], tag: [330, 495]},
+    {ch: 5, loop: 'cold', tee: [270, 40],  tag: [270, 75]},
+    {ch: 6, loop: 'hot',  tee: [580, 40],  tag: [580, 75]},
+    {ch: 7, loop: 'hot',  tee: [940, 200], tag: [940, 165]},
+  ];
+  const tagText = [];
+  const tagGroup = [];
+  sensors.forEach(s => {
+    const g = $('tags');
+    if (!s.inside) svgEl('circle', {class: 'tee ' + s.loop, cx: s.tee[0], cy: s.tee[1], r: 8}, g);
+    const t = svgEl('g', {class: 'tag ' + s.loop}, g);
+    svgEl('title', {}, t).textContent = names[s.ch];
+    svgEl('rect', {x: s.tag[0] - 46, y: s.tag[1] - 15, width: 92, height: 30, rx: 6}, t);
+    const id = svgEl('text', {class: 'id', x: s.tag[0] - 30, y: s.tag[1] + 1}, t);
+    id.textContent = 'T' + s.ch;
+    tagText[s.ch] = svgEl('text', {x: s.tag[0] + 12, y: s.tag[1] + 1}, t);
+    tagText[s.ch].textContent = '--';
+    tagGroup[s.ch] = t;
+  });
+
+  // fans 1,2 on radiator 1, fans 3,4 on radiator 2
+  const fanPos = [[660, 190], [660, 350], [820, 190], [820, 350]];
+  const fanRpmText = [], fanDutyText = [], fanGroup = [];
+  fanPos.forEach(([x, y], i) => {
+    const g = svgEl('g', {class: 'fan'}, $('fans'));
+    svgEl('title', {}, g).textContent = 'Fan ' + (i + 1) + ' (radiator ' + (i < 2 ? 1 : 2) + ')';
+    svgEl('circle', {cx: x, cy: y, r: 44}, g);
+    const b = svgEl('g', {class: 'blade'}, g);
+    for (let a = 0; a < 3; a++)
+      svgEl('ellipse', {cx: x, cy: y - 27, rx: 7, ry: 15, transform: `rotate(${a * 120} ${x} ${y})`, opacity: .45}, b);
+    const lbl = svgEl('text', {class: 'small', x: x, y: y - 20}, g);
+    lbl.textContent = 'Fan ' + (i + 1);
+    fanRpmText[i] = svgEl('text', {x: x, y: y + 2}, g);
+    fanRpmText[i].textContent = '--';
+    fanDutyText[i] = svgEl('text', {class: 'small', x: x, y: y + 22}, g);
+    fanGroup[i] = g;
+  });
+
+  let lastTemps = [];
+  function fmtDelta(a, b) {
+    return Number.isFinite(a) && Number.isFinite(b) ? (a - b).toFixed(1) + ' \u2103' : '--';
+  }
+  function renderLoopTemps(values) {
+    lastTemps = values.map(v => (typeof v === 'number' ? v : NaN));
+    sensors.forEach(s => {
+      const v = lastTemps[s.ch];
+      tagText[s.ch].textContent = Number.isFinite(v) ? v.toFixed(1) + '\u00b0' : '--';
+      tagGroup[s.ch].classList.toggle('stale', !Number.isFinite(v));
+    });
+    const t = lastTemps;
+    $('loopStats').innerHTML =
+      `<span>Peltier hot rise (T6\u2212T3): <b>${fmtDelta(t[6], t[3])}</b></span>` +
+      `<span>Peltier cold drop (T4\u2212T5): <b>${fmtDelta(t[4], t[5])}</b></span>` +
+      `<span>Radiators remove (T6\u2212T7): <b>${fmtDelta(t[6], t[7])}</b></span>` +
+      `<span>Hot tank \u2212 cold tower (T1\u2212T0): <b>${fmtDelta(t[1], t[0])}</b></span>`;
+  }
+
+  async function updateFans() {
+    let f = null;
+    try {
+      const r = await fetch('/api/fans?t=' + Date.now(), {cache: 'no-store'});
+      if (r.ok) f = await r.json();
+    } catch (_) {}
+    for (let i = 0; i < fanPos.length; i++) {
+      const fan = f && f.ok && Array.isArray(f.fans) ? f.fans[i] : null;
+      const rpm = fan && typeof fan.rpm === 'number' ? fan.rpm : null;
+      const duty = fan && typeof fan.duty === 'number' ? fan.duty : null;
+      fanRpmText[i].textContent = rpm === null ? '--' : rpm + ' rpm';
+      fanDutyText[i].textContent = duty === null
+        ? (f && f.enabled === false ? 'not set up' : 'no data') : duty + ' %';
+      fanGroup[i].classList.toggle('spin', rpm !== null && rpm > 0);
+    }
+  }
+  updateFans();
+  setInterval(updateFans, 2000);
+
+  async function updatePower() {
+    let p = null;
+    try {
+      const r = await fetch('/api/power?t=' + Date.now(), {cache: 'no-store'});
+      if (r.ok) p = await r.json();
+    } catch (_) {}
+    const ok = p && p.ok;
+    const show = (id, v, digits, unit) => {
+      const el = $(id);
+      const good = ok && typeof v === 'number';
+      el.textContent = good ? v.toFixed(digits) + ' ' + unit : '--';
+      el.classList.toggle('stale', !good);
+    };
+    show('pwrV', p && p.volts, 2, 'V');
+    show('pwrA', p && p.amps, 2, 'A');
+    show('pwrW', p && p.watts, 1, 'W');
+    if (!ok) $('pwrA').textContent = p && p.enabled === false ? 'not set up' : 'no data';
+    $('pwrErr').textContent = !ok && p && p.error ? p.error : '';
+  }
+  updatePower();
+  setInterval(updatePower, 2000);
+
+  // links to the other boards' own web pages. Clicking a fan, the power box,
+  // the Peltier block, the cooler power buttons or a temperature opens the
+  // board that runs it.
+  fetch('/api/hosts').then(r => r.json()).then(h => {
+    const boards = [
+      ['reader', 'Thermistor reader'],
+      ['switcher', 'PWM switcher'],
+      ['fans', 'Fan controller'],
+      ['power', 'Power meter'],
+    ];
+    // make the diagram parts open the board that controls them
+    const open = (el, key) => {
+      if (!el || !h[key]) return;
+      el.style.cursor = 'pointer';
+      el.addEventListener('click', () => window.open('http://' + h[key] + '/', '_blank', 'noopener'));
+    };
+    fanGroup.forEach(g => open(g, 'fans'));
+    open($('power'), 'power');
+    open($('peltier'), 'switcher');
+    open($('powerSettings'), 'switcher');
+    tagGroup.forEach(g => open(g, 'reader'));
+
+    boards.forEach(([key, label]) => {
+      if (!h[key]) return;
+      const a = document.createElement('a');
+      a.href = 'http://' + h[key] + '/';
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = label + ' \u2197';
+      a.title = h[key];
+      $('boards').appendChild(a);
+    });
+  }).catch(() => {});
 
   function graphUrl(ch) {
     return '/graph?ch=' + ch + '&t=' + Date.now();
@@ -1621,7 +2256,7 @@ function updateGraphView() {
     $('enableGraph').checked = s.enableGraph ?? true;
 
     if (Array.isArray(s.powerSetting)) buildCoolerControls(s.powerSetting.length);
-    renderPowerSettings(s.powerSetting);
+    renderPowerSettings(s.powerSetting, s.dutySetting, s.switcherOk);
 
     (s.disableChan || []).forEach((v, i) => {
       const el = $('disable' + i);
@@ -1654,6 +2289,7 @@ function updateGraphView() {
       if (!r.ok) return;
 
       const values = await r.json();
+      renderLoopTemps(values);
 
       values.forEach((value, ch) => {
         // Update both the all-graphs card and the single-graph card.
@@ -1755,7 +2391,10 @@ setInterval(refreshVisibleGraphs, 8000);
   async function refreshPowerSettings() {
     try {
       const r = await fetch('/api/config?t=' + Date.now(), {cache: 'no-store'});
-      if (r.ok) renderPowerSettings((await r.json()).powerSetting);
+      if (r.ok) {
+        const s = await r.json();
+        renderPowerSettings(s.powerSetting, s.dutySetting, s.switcherOk);
+      }
     } catch (_) {}
   }
 
@@ -1783,6 +2422,9 @@ void setupWebServerRoutes() {
     server.on( "/", HTTP_GET, handlePortal );
     server.on( "/graph", HTTP_GET, handleGraph );
     server.on( "/values", HTTP_GET, handleValues );
+    server.on( "/api/fans", HTTP_GET, handleFans );
+    server.on( "/api/power", HTTP_GET, handlePower );
+    server.on( "/api/hosts", HTTP_GET, handleHosts );
     server.on( "/api/config", HTTP_GET, handleGetConfig );
     server.on( "/api/config", HTTP_POST, handlePostConfig );
 }
@@ -1813,9 +2455,18 @@ void serviceWiFiAndWebServer() {
             printStaMac();
 
             WiFi.disconnect();
-            WiFi.begin( WIFI_SSID, WIFI_PASSWORD );
+            wifiBegin();
         }
     }
+}
+
+// Start (or restart) the Wi-Fi connection, with the static address if enabled.
+void wifiBegin() {
+#if USE_STATIC_IP
+    if( !WiFi.config( STATIC_IP, STATIC_GATEWAY, STATIC_SUBNET, STATIC_DNS ) )
+        rlog.println( "WiFi.config failed; falling back to DHCP." );
+#endif
+    WiFi.begin( WIFI_SSID, WIFI_PASSWORD );
 }
 
 void printMem() {
@@ -1871,8 +2522,84 @@ static void handleValues() {
     // rlog.println("handleValues end");
 }
 
+// Fan speeds for the portal's diagram:
+// {"enabled":true,"ok":true,"age_ms":800,"fans":[{"rpm":1500,"duty":40},..]}
+// rpm and duty are null when unknown, ok is false when the reading is stale.
+// Peltier supply for the portal's diagram:
+// {"enabled":true,"ok":true,"volts":12.05,"amps":20.12,"watts":242.4}
+// the readings are null when unknown or stale.
+static void handlePower() {
+    const uint32_t updated = powerUpdatedMs;
+    const bool ok = updated != 0 && millis() - updated < POWER_STALE_MS;
+    const float v = powerVolts, a = powerAmps, w = powerWatts;
+
+    auto num = []( bool ok, float x, int digits ) {
+        return ( ok && isfinite( x ) ) ? String( x, digits ) : String( "null" );
+    };
+
+    String json;
+    json.reserve( 120 );
+    json += "{\"enabled\":";
+    json += POWER_HOST[0] ? "true" : "false";
+    json += ",\"ok\":";
+    json += ok ? "true" : "false";
+    json += ",\"volts\":" + num( ok, v, 3 );
+    json += ",\"amps\":" + num( ok, a, 3 );
+    json += ",\"watts\":" + num( ok, w, 2 );
+    json += ",\"error\":\"";
+    json += powerError;
+    json += "\"}";
+
+    server.send( 200, "application/json", json );
+}
+
+// Addresses of the other boards, for the links at the top of the portal.
+static void handleHosts() {
+    String json = "{\"reader\":\"";
+    json += READER_HOSTS[0];
+    json += "\",\"switcher\":\"";
+    json += SWITCHER_HOST;
+    json += "\",\"fans\":\"";
+    json += FAN_HOST;
+    json += "\",\"power\":\"";
+    json += POWER_HOST;
+    json += "\"}";
+    server.send( 200, "application/json", json );
+}
+
+static void handleFans() {
+    const uint32_t updated = fanUpdatedMs;
+    const uint32_t age = updated ? millis() - updated : UINT32_MAX;
+    const bool ok = updated != 0 && age < FAN_STALE_MS;
+
+    String json;
+    json.reserve( 160 );
+    json += "{\"enabled\":";
+    json += FAN_HOST[0] ? "true" : "false";
+    json += ",\"ok\":";
+    json += ok ? "true" : "false";
+    json += ",\"age_ms\":";
+    json += updated ? String( age ) : String( "null" );
+    json += ",\"fans\":[";
+
+    for( int i = 0; i < NUM_FANS; i++ ) {
+        if( i )
+            json += ',';
+        const int32_t rpm = fanRpm[i];
+        const int16_t duty = fanDuty[i];
+        json += "{\"rpm\":";
+        json += ( ok && rpm >= 0 ) ? String( rpm ) : String( "null" );
+        json += ",\"duty\":";
+        json += ( ok && duty >= 0 ) ? String( duty ) : String( "null" );
+        json += '}';
+    }
+    json += "]}";
+
+    server.send( 200, "application/json", json );
+}
+
 static void handleGetConfig() {
-    StaticJsonDocument<512> doc;
+    StaticJsonDocument<1024> doc;
 
     doc["setPointT"] = setPointT;
     doc["setPointM"] = setPointM;
@@ -1882,15 +2609,20 @@ static void handleGetConfig() {
     doc["curScale"] = curScale;
     doc["enableGraph"] = enableGraph;
 
+    doc["switcherOk"] = switcherOk;
+    doc["curDutyPercent"] = curDutyPercent;
+
     JsonArray power = doc.createNestedArray( "powerSetting" );
+    JsonArray duty = doc.createNestedArray( "dutySetting" );
     JsonArray disabled = doc.createNestedArray( "disableChan" );
 
     for( int i = 0; i < NUM_COOLERS; i++ ) {
         power.add( powerSetting[i] );
+        duty.add( dutySetting[i] );
         disabled.add( disableChan[i] );
     }
 
-    char json[512];
+    char json[1024];
     size_t len = serializeJson( doc, json, sizeof( json ) );
 
     if( len == 0 ) {
@@ -2638,77 +3370,8 @@ static bool needsSetup = true; // if true the logicEngine will re/set up anythin
 // set to true to auto-tune on startup
 bool tuning = false;
 
-uint32_t compensatedPwmOnTimeMs( uint32_t duty, uint32_t pwmPeriodMs ) {
-    if( pwmPeriodMs == 0 || duty == 0 )
-        return 0;
-
-    // At full duty there is no off edge to compensate.
-    if( duty >= maxDuty )
-        return pwmPeriodMs;
-
-    const uint32_t requestedOnTimeMs = pwmPeriodMs * duty / maxDuty;
-
-    // Can't produce a positive pulse this short after compensation.
-    if( requestedOnTimeMs <= switchOffDelayMs )
-        return 0;
-
-    return requestedOnTimeMs - switchOffDelayMs;
-}
-
-int softwarePwm( uint32_t duty, uint32_t pwmPeriodMs, uint32_t offsetMs ) {
-    if( pwmPeriodMs == 0 || duty <= 0 )
-        return 0;
-
-    if( duty >= maxDuty )
-        return 1;
-
-    const uint32_t phaseMs = ( millis() % pwmPeriodMs + offsetMs % pwmPeriodMs ) % pwmPeriodMs;
-
-    const uint32_t onTimeMs = compensatedPwmOnTimeMs( duty, pwmPeriodMs );
-
-    return phaseMs < onTimeMs;
-}
-
-uint32_t msUntilNextPwmEdge( uint32_t duty ) {
-    const uint32_t onTimeMs = compensatedPwmOnTimeMs( duty, periodMs );
-
-    // No PWM edges when fully off or fully on.
-    if( onTimeMs == 0 || onTimeMs >= periodMs )
-        return UINT32_MAX;
-
-    const uint32_t basePhase = millis() % periodMs;
-    uint32_t earliestEdgeMs = UINT32_MAX;
-
-    for( int i = 0; i < NUM_COOLERS; i++ ) {
-        const uint32_t offsetMs = ( periodMs / NUM_COOLERS ) * i;
-        const uint32_t phaseMs = ( basePhase + offsetMs ) % periodMs;
-
-        const uint32_t untilEdgeMs = ( phaseMs < onTimeMs ) ? ( onTimeMs - phaseMs ) : ( periodMs - phaseMs );
-
-        if( untilEdgeMs < earliestEdgeMs )
-            earliestEdgeMs = untilEdgeMs;
-    }
-
-    return earliestEdgeMs;
-}
-
-// /////////////////////////////
-// // This can be used to stagger the on/off cycle.
-// // If you have x switches, set offsetMs = periodMs / x.
-// // int softwarePwm( int duty, uint32_t periodMs, uint32_t offsetMs ) {
-// // if( periodMs == 0 || duty <= 0 )
-// // return 0;
-// // if( duty >= maxDuty )
-// // return 1;
-// //
-// // uint32_t phaseMs = ( millis() % periodMs + offsetMs % periodMs ) % periodMs;
-// // uint32_t onTimeMs = periodMs * duty / maxDuty;
-// //
-// // return phaseMs < onTimeMs;
-// // }
-
-// Same thing, but period is in seconds and it doesn't stagger.
-int softwarePwm( uint32_t duty, uint32_t periodSeconds ) { return softwarePwm( duty, periodSeconds * 1000, 0 ); }
+// The software PWM that used to live here (softwarePwm(), msUntilNextPwmEdge())
+// is gone: the pwm-switcher does the PWM in hardware now. See switchTask().
 
 bool settingsChanged() {
     static float _kP, _kI, _kD, _kBias, _waterMark;
@@ -3440,8 +4103,13 @@ void handleControl() {
         // Process safety checks on all engines.
         safetyCheck();
 
+        controlStarted = true;
+
         xSemaphoreGive( switchMutex );
     }
+
+    // send the new duty to the pwm-switcher now instead of at its next poll
+    notifySwitchTask();
 }
 
 // unused now - won't go slow enough.  hardwarePWM can't go below 4Hz
@@ -3477,7 +4145,7 @@ int setupHardwarePWM( int pin, int freq ) {
 /*****************/
 
 void safetyCheck() {
-    const float maxTemp = 40.0;
+    const float maxTemp = SAFETY_MAX_TEMP_C;
     const float minTemp = setPointM; // configured in the gem menu
 
     static unsigned long disableTimeout[NUM_COOLERS];
@@ -3486,19 +4154,20 @@ void safetyCheck() {
     unsigned long now = millis();
     const unsigned long timeoutLength = 60 * 1000; // 60 seconds defrost/cooloff period
 
-    // R0 tower, R5 cold side, R6 hot side and R7 tank. Each one covers all four
-    // coolers, so a fault on any of them turns all four off. A missing or stale
-    // reading is NAN and counts as a fault. R1-R4 are not checked.
-    const int safetyChannels[] = { CH_TOWER, CH_COLD, CH_HOT, CH_TANK };
+    // T0 cold tower, T1 hot tank, T5 Peltier cold out, T6 Peltier hot out and
+    // T7 radiator out. Each one covers all the coolers, so a fault on any of
+    // them turns them all off. A missing or stale reading is NAN and counts as
+    // a fault. T2-T4 are not checked.
+    const int safetyChannels[] = { CH_TOWER, CH_HOT_TANK, CH_COLD_OUT, CH_HOT_OUT, CH_RAD_OUT };
 
     for( int i : safetyChannels ) {
         const float temp = tempC[i];
 
-        // if too hot or too cold (frozen water block) turn off all four coolers
+        // if too hot or too cold (frozen water block) turn off all the coolers
         if( !std::isfinite( temp ) || temp >= maxTemp || temp <= minTemp ) {
             if( !lastLog[i] || now - lastLog[i] > 30000 ) {
             	static char buf[200];
-                snprintf( buf,sizeof(buf),"sensor %d (%s) fault/overheating/frozen water block: %5.2f\n", i, channelName( i ), temp );
+                snprintf( buf,sizeof(buf),"sensor T%d (%s) fault/overheating/frozen water block: %5.2f\n", i, channelName( i ), temp );
                 rlog.println(buf);
                 popUp(buf,false);  // can't be blocking or channel will not be turned off
                 
@@ -3685,7 +4354,7 @@ void setup() {
     // The temperatures come over Wi-Fi, so connect now instead of at the end of setup()
     WiFi.mode( WIFI_STA );
     WiFi.setAutoReconnect( true );
-    WiFi.begin( WIFI_SSID, WIFI_PASSWORD );
+    wifiBegin();
     lastWiFiAttemptMs = millis();
 
     rlog.println( "Connecting to Wi-Fi: " );
@@ -3697,6 +4366,13 @@ void setup() {
 
     // start polling the thermistor readers
     setupRemoteTempTask();
+    setupFanTask();
+    setupPowerTask();
+
+    // Start talking to the pwm-switcher right away. Until handleControl() has
+    // run it sends 0 % to every cooler, which turns them off if this
+    // controller was reset while they were running.
+    setupSwitchTask();
 
     // Wait for a reading from every channel, but not forever. If a reader is
     // down its channels stay NAN, and safetyCheck() keeps the coolers off.
@@ -3738,8 +4414,6 @@ void setup() {
     // wifi / networking stuff for the web portal
     setupWebServerRoutes();
 
-    // setup the taks that controls the power output (software PWM)
-    setupSwitchTask();
 
     // loop/setup runs at priority 1 on my system
     // you can check it by uncommenting this line
@@ -4353,4 +5027,45 @@ The channels are now R0-R7: R0 tower (control input), R5 cold side and R6 hot
 side of all four coolers, R7 tank. R1-R4 are only displayed. The graphs store
 degrees C instead of millivolts. A missing or stale reading is NAN, and the
 safety check turns all four coolers off until good readings come back.
+
+Dec 14, 2026
+
+The coolers are now switched by the 5 channel Wi-Fi pwm-switcher
+(https://github.com/swalker2600/pwm-switcher) instead of GPIO pins on this
+board. Each switcher channel drives one of the five peliters (C1-C5 on
+CH0-CH4, set in SWITCHER_CH). The switcher's IRLB8721 MOSFETs switch fast, so
+it does real hardware PWM at 1 kHz and the slow 2 second software PWM is gone.
+switchTask() now sends the duty for every cooler to /api/set in one request
+whenever it changes, and every 2 seconds anyway as a keepalive. A disabled
+cooler (menu or safetyCheck) gets 0 %. All coolers get 0 % from boot until the
+control engines have run once.
+
+The controller can't turn the coolers off if it can't reach the switcher, so
+set FAILSAFE_TIMEOUT_S on the switcher (10 s works with the 2 s keepalive).
+The header lights turn orange when the switcher isn't answering, and the web
+page shows each cooler's duty as the switcher reports it.
+
+Later on Dec 14, 2026
+
+Relabelled the eight temperature channels to match where the sensors really
+are (see "Temperature channels" at the top): T0 cold tower, T1 hot tank, T2
+between the radiators, T3 hot pump to Peltiers, T4 cold pump to Peltiers, T5
+Peltiers to the top of the tower, T6 Peltiers to radiator 1, T7 radiator 2 to
+the hot tank. The channel numbers didn't change, so the control (T0) and the
+safety check (T0, T5, T6, T7) still watch the same sensors. The safety check
+now also watches the hot tank (T1), with the same SAFETY_MAX_TEMP_C (40 C)
+limit and fault/NAN handling as the others.
+
+The temperature channels are now called T0-T7 (they were R0-R7) on the web
+page and in the comments. The TFT and OLED keep their two letter names.
+
+The web page now starts with a diagram of both coolant loops showing the live
+reading at each sensor, a few temperature differences across the Peltiers and
+radiators, and the speed of the four radiator fans. The fan speeds come from
+the fan-controller's /status, polled by fanTask() every 2 seconds and served
+to the page at /api/fans. FAN_HOST is the fan controller's address.
+
+The diagram also shows the volts, amps and watts going to the Peltiers, read
+from the power meter's /api/power by powerTask() every 2 seconds and served to
+the page at /api/power. POWER_HOST is the power meter's address.
 */
