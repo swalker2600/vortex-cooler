@@ -261,9 +261,17 @@ void drawGraphUnlocked( Gfx &gfx, struct rbuf *rb, int16_t PLOT_X, int16_t PLOT_
         gfx.drawRect( PLOT_X - 1, PLOT_Y - 1, PLOT_W + 2, PLOT_H + 2, borderColor );
 
     int16_t oldY = 0;
+    bool havePrev = false;
 
     for( int16_t i = 0; i < PLOT_W; ++i ) {
         int logicalIndex = i + offset;
+
+        // Slots older than count hold no reading (after a boot or a clear).
+        // Leave them blank instead of drawing them as 0 C.
+        if( logicalIndex < (int)( rb->size - rb->count ) ) {
+            gfx.drawFastVLine( i + PLOT_X, PLOT_Y, PLOT_H, BLACK );
+            continue;
+        }
 
         // Only render valid buffer data.
         if( logicalIndex < 0 || logicalIndex >= rb->size ) {
@@ -291,7 +299,7 @@ void drawGraphUnlocked( Gfx &gfx, struct rbuf *rb, int16_t PLOT_X, int16_t PLOT_
 
         gfx.drawFastVLine( x + PLOT_X, PLOT_Y, PLOT_H, BLACK );
 
-        if( i > 0 ) {
+        if( havePrev ) {
             int x0 = x - 1;
             int y0 = oldY;
             int x1 = x;
@@ -310,6 +318,7 @@ void drawGraphUnlocked( Gfx &gfx, struct rbuf *rb, int16_t PLOT_X, int16_t PLOT_
         }
 
         oldY = y;
+        havePrev = true;
     }
 }
 

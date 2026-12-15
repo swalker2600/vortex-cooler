@@ -403,6 +403,76 @@ float lastGoodTempC[numChannels];
 // why each channel is NAN right now, for the log and the safety popup
 char tempWhy[numChannels][40];
 
+// Rate of change of each channel for the web page: a least-squares line through
+// the readings of the last SLOPE_WINDOW_MS, in C per minute. remoteTempTask()
+// adds each new reading with the time the reader took it; the web server reads
+// it from the other core, hence the spinlock.
+const uint32_t SLOPE_WINDOW_MS = 60 * 1000;
+const int SLOPE_SLOTS = 80; // more than one window of 1 s readings
+struct SlopeRing {
+    uint32_t ms[SLOPE_SLOTS];
+    float v[SLOPE_SLOTS];
+    int head, count;
+    uint32_t lastMs;
+};
+SlopeRing slopeRing[numChannels];
+portMUX_TYPE slopeMux = portMUX_INITIALIZER_UNLOCKED;
+
+void slopeAdd( int ch, uint32_t ms, float v ) {
+    SlopeRing &r = slopeRing[ch];
+    if( ms == r.lastMs || !std::isfinite( v ) )
+        return; // no new reading
+    portENTER_CRITICAL( &slopeMux );
+    r.lastMs = ms;
+    r.ms[r.head] = ms;
+    r.v[r.head] = v;
+    r.head = ( r.head + 1 ) % SLOPE_SLOTS;
+    if( r.count < SLOPE_SLOTS )
+        r.count++;
+    portEXIT_CRITICAL( &slopeMux );
+}
+
+// C per minute over the last minute, NAN without at least 20 s of readings
+// or when the channel has no reading now.
+float slopePerMin( int ch ) {
+    if( !std::isfinite( tempC[ch] ) )
+        return NAN;
+    static uint32_t ms[SLOPE_SLOTS];
+    static float v[SLOPE_SLOTS];
+    int n = 0;
+    const uint32_t now = millis();
+    const SlopeRing &r = slopeRing[ch];
+    // copy the readings in the window, newest first
+    portENTER_CRITICAL( &slopeMux );
+    for( int k = 0; k < r.count; k++ ) {
+        const int j = ( r.head + SLOPE_SLOTS - 1 - k ) % SLOPE_SLOTS;
+        if( now - r.ms[j] > SLOPE_WINDOW_MS )
+            break;
+        ms[n] = r.ms[j];
+        v[n] = r.v[j];
+        n++;
+    }
+    portEXIT_CRITICAL( &slopeMux );
+
+    if( n < 5 || ms[0] - ms[n - 1] < 20000 )
+        return NAN;
+    // x in seconds and y relative to the newest reading keep floats precise
+    double sx = 0, sy = 0;
+    for( int k = 0; k < n; k++ ) {
+        sx += (int32_t)( ms[k] - ms[0] ) / 1000.0;
+        sy += v[k] - v[0];
+    }
+    const double mx = sx / n, my = sy / n;
+    double sxx = 0, sxy = 0;
+    for( int k = 0; k < n; k++ ) {
+        const double dx = (int32_t)( ms[k] - ms[0] ) / 1000.0 - mx;
+        const double dy = ( v[k] - v[0] ) - my;
+        sxx += dx * dx;
+        sxy += dx * dy;
+    }
+    return sxx > 0 ? (float)( sxy / sxx * 60.0 ) : NAN;
+}
+
 // per-reader status for logging
 uint32_t readerFailCount[numReaders] = {};
 
@@ -804,9 +874,6 @@ uint32_t switcherFailCount = 0;
 // Send one duty per cooler to the switcher. On success, copies what the
 // switcher reports back into dutySetting[] and powerSetting[] and returns true.
 bool sendSwitcher( const float *duty ) {
-    WiFiClient client;
-    HTTPClient http;
-    const uint32_t t0 = millis();
     // log the first few failures in a row, then every 30th
     const bool logIt = switcherFailCount < 3 || switcherFailCount % 30 == 0;
 
@@ -817,27 +884,19 @@ bool sendSwitcher( const float *duty ) {
         url += part;
     }
 
-    http.setConnectTimeout( SWITCHER_TIMEOUT_MS );
-    http.setTimeout( SWITCHER_TIMEOUT_MS );
-    http.setReuse( false );
-
-    if( !http.begin( client, url ) ) {
-        if( logIt )
-            rlog.printf( "switcher %s: bad URL %s\n", SWITCHER_HOST, url.c_str() );
-        return false;
-    }
-
-    int code = http.GET();
+    // A dropped connection fails fast and is retried at once; a timeout is
+    // retried by switchTask() SWITCHER_RETRY_MS later. Setting the same duties
+    // twice is harmless.
+    String body;
+    uint32_t ms;
+    bool retried;
+    const int code = httpGetRetry( url, SWITCHER_TIMEOUT_MS, body, ms, retried );
     if( code != HTTP_CODE_OK ) {
         if( logIt )
-            rlog.printf( "switcher %s: set failed after %lums: %d %s\n", SWITCHER_HOST, (unsigned long)( millis() - t0 ), code,
-                         code < 0 ? HTTPClient::errorToString( code ).c_str() : "HTTP status" );
-        http.end();
+            rlog.printf( "switcher %s: set failed after %lums%s: %d %s\n", SWITCHER_HOST, (unsigned long)ms,
+                         retried ? " and a retry" : "", code, httpErrorText( code, ms, SWITCHER_TIMEOUT_MS ).c_str() );
         return false;
     }
-
-    String body = http.getString();
-    http.end();
 
     // the reply is the same JSON as /api/state, only keep the duties
     StaticJsonDocument<128> filter;
@@ -1044,6 +1103,9 @@ void remoteTempTask( void *param ) {
                 rlog.printf( "T%d %s is back: %.2f\n", i, channelName( i ), tempC[i] );
             wasNan[i] = isNan;
         }
+
+        for( int i = 0; i < numChannels; i++ )
+            slopeAdd( i, tempUpdatedMs[i], tempC[i] );
 
         // The graphs can't hold NAN, so a missing reading repeats the last good
         // one there. The control and safety code still see NAN in tempC[].
@@ -1878,6 +1940,7 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
     #loops .powerVal.stale { fill: #f0a020; font-size: 15px; }
     #loopStats { display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; justify-content: center; margin-top: .4rem; }
     #loopStats b { font-weight: 600; }
+    .slope { color: #9fb3c8; font-size: .9em; margin-top: .2rem; }
   </style>
 </head>
 <body>
@@ -2091,12 +2154,21 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       'Peltier supply (power meter). Duty per cooler: ' + d.map(x => x.toFixed(1) + ' %').join(', ');
   }
 
+  // cold tower (T0) and hot tank (T1) show their rate of change over the last minute
+  const SLOPE_CHANNELS = [0, 1];
+  let lastSlopes = [];
+  function fmtSlope(v) {
+    if (!Number.isFinite(v)) return '--';
+    return (v > 0 ? '+' : v < 0 ? '\u2212' : '') + Math.abs(v).toFixed(3) + ' \u2103/min';
+  }
+
   function makeCard(ch) {
     const card = document.createElement('div');
     card.className = 'card';
     card.dataset.channel = String(ch);
     card.innerHTML = `<h3>${names[ch]}</h3>
       <div id="value${ch}">--</div>
+      ${SLOPE_CHANNELS.includes(ch) ? `<div class="slope" id="slope${ch}">Slope --</div>` : ''}
       <img id="graph${ch}" alt="${names[ch]} graph">`;
     return card;
   }
@@ -2178,7 +2250,9 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       `<span>Peltier hot rise (T6\u2212T3): <b>${fmtDelta(t[6], t[3])}</b></span>` +
       `<span>Peltier cold drop (T4\u2212T5): <b>${fmtDelta(t[4], t[5])}</b></span>` +
       `<span>Radiators remove (T6\u2212T7): <b>${fmtDelta(t[6], t[7])}</b></span>` +
-      `<span>Hot tank \u2212 cold tower (T1\u2212T0): <b>${fmtDelta(t[1], t[0])}</b></span>`;
+      `<span>Hot tank \u2212 cold tower (T1\u2212T0): <b>${fmtDelta(t[1], t[0])}</b></span>` +
+      `<span>Cold tower slope: <b>${fmtSlope(lastSlopes[0])}</b></span>` +
+      `<span>Hot tank slope: <b>${fmtSlope(lastSlopes[1])}</b></span>`;
   }
 
   async function updateFans() {
@@ -2359,7 +2433,16 @@ function updateGraphView() {
       if (!r.ok) return;
 
       const values = await r.json();
+      try {
+        const rs = await fetch('/api/slopes?t=' + Date.now(), {cache:'no-store'});
+        if (rs.ok) lastSlopes = (await rs.json()).map(v => (typeof v === 'number' ? v : NaN));
+      } catch (_) {}
       renderLoopTemps(values);
+      SLOPE_CHANNELS.forEach(ch => {
+        document.querySelectorAll(`[id="slope${ch}"]`).forEach(el => {
+          el.textContent = 'Slope ' + fmtSlope(lastSlopes[ch]) + ' (last minute)';
+        });
+      });
 
       values.forEach((value, ch) => {
         // Update both the all-graphs card and the single-graph card.
@@ -2492,6 +2575,7 @@ void setupWebServerRoutes() {
     server.on( "/", HTTP_GET, handlePortal );
     server.on( "/graph", HTTP_GET, handleGraph );
     server.on( "/values", HTTP_GET, handleValues );
+    server.on( "/api/slopes", HTTP_GET, handleSlopes );
     server.on( "/api/fans", HTTP_GET, handleFans );
     server.on( "/api/power", HTTP_GET, handlePower );
     server.on( "/api/hosts", HTTP_GET, handleHosts );
@@ -2565,6 +2649,22 @@ void printStaMac() {
 }
 
 #include <math.h>
+
+// rate of change of every channel in C per minute over the last minute,
+// [s0, s1, ...], null where there isn't enough data
+static void handleSlopes() {
+    String json;
+    json.reserve( 96 );
+    json += '[';
+    for( int ch = 0; ch < numChannels; ++ch ) {
+        if( ch > 0 )
+            json += ',';
+        const float s = slopePerMin( ch );
+        json += std::isfinite( s ) ? String( s, 4 ) : String( "null" );
+    }
+    json += ']';
+    server.send( 200, "application/json", json );
+}
 
 static void handleValues() {
     // rlog.println("handleValues begin");
@@ -2738,7 +2838,9 @@ static void handlePostConfig() {
 }
 
 #define GRAPH_STORE_MAGIC UINT32_C( 0x52424731 ) /* "RBG1" */
-#define GRAPH_STORE_VERSION UINT32_C( 1 )
+// Version 2: version 1 saved only the first half of each float buffer (it
+// sized them as int16), so a restore left the other half 0 C.
+#define GRAPH_STORE_VERSION UINT32_C( 2 )
 
 static const char *GRAPH_FILE = "/graphs.bin";
 static const char *GRAPH_TMP_FILE = "/graphs.tmp";
@@ -2761,10 +2863,10 @@ struct graph_store_buffer {
     uint64_t size;
     uint64_t head;
     uint64_t count;
-    int32_t sum;
-    int16_t min;
-    int16_t max;
-    int32_t avg;
+    float sum;
+    float min;
+    float max;
+    float avg;
 };
 
 /*
@@ -2790,11 +2892,11 @@ static bool storeAddSize( size_t *total, size_t amount ) {
 }
 
 static bool storeBufferBytes( size_t bufferSize, size_t *bytes ) {
-    if( bufferSize > SIZE_MAX / sizeof( int16_t ) ) {
+    if( bufferSize > SIZE_MAX / sizeof( float ) ) {
         return false;
     }
 
-    *bytes = bufferSize * sizeof( int16_t );
+    *bytes = bufferSize * sizeof( float );
     return true;
 }
 
@@ -3598,6 +3700,7 @@ void runEngine( logicEngine engine, char *engineName ) {
     char dutyStr[60];
     snprintf( dutyStr, sizeof( dutyStr ), "duty: %6.2f%% (%6.2f%%) error: %f dT: %f", curDutyPercent, duty, error, deltaT );
 
+
     rlog.printf( "%s %s %s %s %s\n", tStr( now ), engineName, tempStr, dutyStr, (settingsChanged()) ? settingsStr:"" );
 
     oldTemp = curTemp;
@@ -4238,6 +4341,14 @@ void safetyCheck() {
 
     static unsigned long disableTimeout[NUM_COOLERS];
     static unsigned long lastLog = 0;
+    static unsigned long missingSince = 0; // when the current run of missing readings began, 0 = none
+    static bool missingPopupShown = false;
+
+    // A missing reading is usually a Wi-Fi hiccup or a reader restart and
+    // clears by itself. The coolers still go off at once, but the popup only
+    // shows if readings stay missing this long. A real temperature fault
+    // (too hot, freeze limit) pops up straight away.
+    const unsigned long MISSING_POPUP_MS = 30 * 1000;
 
     unsigned long now = millis();
     const unsigned long timeoutLength = 60 * 1000; // 60 seconds defrost/cooloff period
@@ -4253,6 +4364,8 @@ void safetyCheck() {
     static char buf[400];
     size_t len = 0;
     bool fault = false;
+    bool tempFault = false;
+    bool missing = false;
     bool allNan = true;
 
     for( int i : safetyChannels ) {
@@ -4266,6 +4379,10 @@ void safetyCheck() {
             if( !fault )
                 len = snprintf( buf, sizeof( buf ), "Coolers off for %lus:\n", timeoutLength / 1000 );
             fault = true;
+            if( noReading )
+                missing = true;
+            else
+                tempFault = true;
 
             if( len < sizeof( buf ) ) {
                 if( noReading )
@@ -4283,17 +4400,33 @@ void safetyCheck() {
         } // end error check
     }
 
-    if( fault && ( !lastLog || now - lastLog > 30000 ) ) {
+    if( missing ) {
+        if( !missingSince )
+            missingSince = now;
+    } else {
+        missingSince = 0;
+        missingPopupShown = false;
+    }
+
+    // log every fault, at most every 30 s while it lasts
+    const bool logNow = fault && ( !lastLog || now - lastLog > 30000 );
+    if( logNow ) {
         rlog.printf( "%s", buf );
-
-        // Right after boot the readings haven't arrived yet, so every
-        // channel is NAN. Log it and keep the coolers off, but don't
-        // pop up a fault for it.
-        const bool bootNan = allNan && now < BOOT_NAN_POPUP_GRACE_MS;
-        if( !bootNan )
-            popUp( buf, false ); // can't be blocking or channel will not be turned off
-
         lastLog = now;
+    }
+
+    // Right after boot the readings haven't arrived yet, so every channel is
+    // NAN. Keep the coolers off, but don't pop up a fault for it.
+    const bool bootNan = allNan && now < BOOT_NAN_POPUP_GRACE_MS;
+
+    if( tempFault && logNow ) {
+        popUp( buf, false ); // can't be blocking or channel will not be turned off
+    } else if( missing && !missingPopupShown && !bootNan && now - missingSince >= MISSING_POPUP_MS ) {
+        snprintf( buf + strnlen( buf, sizeof( buf ) ), sizeof( buf ) - strnlen( buf, sizeof( buf ) ),
+                  "(no readings for %lus)\n", ( now - missingSince ) / 1000 );
+        rlog.printf( "%s", buf );
+        popUp( buf, false );
+        missingPopupShown = true;
     }
 
     for( int i = 0; i < NUM_COOLERS; i++ ) {
