@@ -176,6 +176,9 @@ const int CH_RAD_OUT = 7;  // T7 "RO" radiator 2 -> hot tank
 // safetyCheck() turns every cooler off when a watched sensor reaches this.
 // It applies to all of them, the hot tank (T1) included.
 const float SAFETY_MAX_TEMP_C = 40.0;
+// For this long after boot a missing (NAN) reading is only logged, not shown as
+// a fault popup: the readers haven't answered yet. Coolers still stay off.
+const unsigned long BOOT_NAN_POPUP_GRACE_MS = 15000;
 const int maxScale = 10;
 
 // main handles into graph data
@@ -4211,7 +4214,13 @@ void safetyCheck() {
             	static char buf[200];
                 snprintf( buf,sizeof(buf),"sensor T%d (%s) fault/overheating/frozen water block: %5.2f\n", i, channelName( i ), temp );
                 rlog.println(buf);
-                popUp(buf,false);  // can't be blocking or channel will not be turned off
+
+                // Right after boot the readings haven't arrived yet, so every
+                // channel is NAN. Log it and keep the coolers off, but don't
+                // pop up a fault for it.
+                const bool bootNan = !std::isfinite( temp ) && now < BOOT_NAN_POPUP_GRACE_MS;
+                if( !bootNan )
+                    popUp(buf,false);  // can't be blocking or channel will not be turned off
                 
                 lastLog[i] = now;
             }
@@ -4502,9 +4511,15 @@ void loop() {
     timer( "pollInputs", false );
 
     if( curDutyPercent != oldDutyPercent ) {
-        timer( "drawMenu", true );
-        menu.drawMenu();
-        timer( "drawMenu", false );
+        // Don't draw the menu over an open popup. The popup still gets the
+        // knob, so hiding it left the knob dead until button A closed it.
+        if( popupActive ) {
+            popupDirty = true;
+        } else {
+            timer( "drawMenu", true );
+            menu.drawMenu();
+            timer( "drawMenu", false );
+        }
         oldDutyPercent = curDutyPercent;
     }
 
