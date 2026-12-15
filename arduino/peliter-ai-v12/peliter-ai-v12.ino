@@ -400,6 +400,9 @@ uint32_t tempUpdatedMs[numChannels] = {};
 // last good reading of each channel, used to keep the graphs continuous
 float lastGoodTempC[numChannels];
 
+// why each channel is NAN right now, for the log and the safety popup
+char tempWhy[numChannels][40];
+
 // per-reader status for logging
 uint32_t readerFailCount[numReaders] = {};
 
@@ -408,8 +411,8 @@ uint32_t readerFailCount[numReaders] = {};
 // ==================================================
 //
 // HTTPClient reports every failed connect as -1 "connection refused", also a
-// connect that simply timed out. httpGetRetry() retries a connect that failed
-// quickly (well inside the timeout) once, right away. A connect that used up the
+// connect that simply timed out. httpGetRetry() retries a request that failed
+// quickly (well inside the timeout) once, right away. One that used up the
 // timeout is not retried, so a poll never takes much more than timeoutMs.
 
 const int HTTP_BAD_URL = -100; // http.begin() rejected the URL
@@ -440,8 +443,10 @@ int httpGetRetry( const String &url, uint16_t timeoutMs, String &body, uint32_t 
             body = http.getString();
         http.end();
 
-        const bool fastConnectFail = code == HTTPC_ERROR_CONNECTION_REFUSED && millis() - tryStart < timeoutMs / 2;
-        if( !fastConnectFail || attempt > 0 )
+        // any error that came back well inside the timeout (a refused or
+        // dropped connection) is worth one more try; a timeout is not
+        const bool fastFail = code < 0 && millis() - tryStart < timeoutMs / 2;
+        if( !fastFail || attempt > 0 )
             break;
         retried = true;
     }
@@ -528,6 +533,8 @@ bool pollReader( int reader ) {
                 tempUpdatedMs[i] = now - age;
             } else {
                 tempC[i] = NAN;
+                snprintf( tempWhy[i], sizeof( tempWhy[i] ), "reader: %s, age %ld ms", status,
+                          age == UINT32_MAX ? -1L : (long)age );
             }
         }
     }
@@ -1016,9 +1023,26 @@ void remoteTempTask( void *param ) {
 
         // anything we haven't heard about recently is invalid
         const uint32_t now = millis();
+        static bool wasNan[numChannels];
         for( int i = 0; i < numChannels; i++ ) {
-            if( SENSOR_MAP[i].reader < 0 || tempUpdatedMs[i] == 0 || now - tempUpdatedMs[i] > TEMP_STALE_MS )
+            if( SENSOR_MAP[i].reader < 0 ) {
                 tempC[i] = NAN;
+                snprintf( tempWhy[i], sizeof( tempWhy[i] ), "no sensor" );
+            } else if( tempUpdatedMs[i] == 0 ) {
+                tempC[i] = NAN;
+                snprintf( tempWhy[i], sizeof( tempWhy[i] ), "no reading yet" );
+            } else if( now - tempUpdatedMs[i] > TEMP_STALE_MS ) {
+                tempC[i] = NAN;
+                snprintf( tempWhy[i], sizeof( tempWhy[i] ), "stale, %lu ms old", (unsigned long)( now - tempUpdatedMs[i] ) );
+            }
+
+            // log each change between a reading and NAN, so the log shows when and why
+            const bool isNan = !std::isfinite( tempC[i] );
+            if( isNan && !wasNan[i] && tempUpdatedMs[i] != 0 )
+                rlog.printf( "T%d %s is NAN: %s\n", i, channelName( i ), tempWhy[i] );
+            else if( !isNan && wasNan[i] && tempUpdatedMs[i] != 0 )
+                rlog.printf( "T%d %s is back: %.2f\n", i, channelName( i ), tempC[i] );
+            wasNan[i] = isNan;
         }
 
         // The graphs can't hold NAN, so a missing reading repeats the last good
@@ -4213,7 +4237,7 @@ void safetyCheck() {
     const float minTemp = setPointM; // configured in the gem menu
 
     static unsigned long disableTimeout[NUM_COOLERS];
-    static unsigned long lastLog[numChannels];
+    static unsigned long lastLog = 0;
 
     unsigned long now = millis();
     const unsigned long timeoutLength = 60 * 1000; // 60 seconds defrost/cooloff period
@@ -4224,24 +4248,32 @@ void safetyCheck() {
     // a fault. T2-T4 are not checked.
     const int safetyChannels[] = { CH_TOWER, CH_HOT_TANK, CH_COLD_OUT, CH_HOT_OUT, CH_RAD_OUT };
 
+    // Every faulted sensor goes into one message, so the popup shows them all
+    // (one popup per sensor used to leave only the last one, T7, on screen).
+    static char buf[400];
+    size_t len = 0;
+    bool fault = false;
+    bool allNan = true;
+
     for( int i : safetyChannels ) {
         const float temp = tempC[i];
+        const bool noReading = !std::isfinite( temp );
+        if( !noReading )
+            allNan = false;
 
         // if too hot or too cold (frozen water block) turn off all the coolers
-        if( !std::isfinite( temp ) || temp >= maxTemp || temp <= minTemp ) {
-            if( !lastLog[i] || now - lastLog[i] > 30000 ) {
-            	static char buf[200];
-                snprintf( buf,sizeof(buf),"sensor T%d (%s) fault/overheating/frozen water block: %5.2f\n", i, channelName( i ), temp );
-                rlog.println(buf);
+        if( noReading || temp >= maxTemp || temp <= minTemp ) {
+            if( !fault )
+                len = snprintf( buf, sizeof( buf ), "Coolers off for %lus:\n", timeoutLength / 1000 );
+            fault = true;
 
-                // Right after boot the readings haven't arrived yet, so every
-                // channel is NAN. Log it and keep the coolers off, but don't
-                // pop up a fault for it.
-                const bool bootNan = !std::isfinite( temp ) && now < BOOT_NAN_POPUP_GRACE_MS;
-                if( !bootNan )
-                    popUp(buf,false);  // can't be blocking or channel will not be turned off
-                
-                lastLog[i] = now;
+            if( len < sizeof( buf ) ) {
+                if( noReading )
+                    len += snprintf( buf + len, sizeof( buf ) - len, "T%d %s no reading (%s)\n", i, channelName( i ), tempWhy[i] );
+                else if( temp >= maxTemp )
+                    len += snprintf( buf + len, sizeof( buf ) - len, "T%d %s too hot: %.2fC\n", i, channelName( i ), temp );
+                else
+                    len += snprintf( buf + len, sizeof( buf ) - len, "T%d %s at/below freeze limit: %.2fC\n", i, channelName( i ), temp );
             }
 
             for( int c = 0; c < NUM_COOLERS; c++ ) {
@@ -4249,6 +4281,19 @@ void safetyCheck() {
                 disableTimeout[c] = now;
             }
         } // end error check
+    }
+
+    if( fault && ( !lastLog || now - lastLog > 30000 ) ) {
+        rlog.printf( "%s", buf );
+
+        // Right after boot the readings haven't arrived yet, so every
+        // channel is NAN. Log it and keep the coolers off, but don't
+        // pop up a fault for it.
+        const bool bootNan = allNan && now < BOOT_NAN_POPUP_GRACE_MS;
+        if( !bootNan )
+            popUp( buf, false ); // can't be blocking or channel will not be turned off
+
+        lastLog = now;
     }
 
     for( int i = 0; i < NUM_COOLERS; i++ ) {
