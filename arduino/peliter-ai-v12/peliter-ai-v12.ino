@@ -364,8 +364,10 @@ const TempSource SENSOR_MAP[numChannels] = {
     { 0, 4 }, { 0, 5 }, { 0, 6 }, { 0, 7 }, // T4-T7
 };
 
-// A reading older than this is treated as missing
-const uint32_t TEMP_STALE_MS = 5000;
+// A reading older than this is treated as missing. It has to cover one slow
+// poll (READER_TIMEOUT_MS) plus the reader's own scan time (about 1.6 s) plus
+// the 1 s poll interval, or a single lost packet trips safetyCheck().
+const uint32_t TEMP_STALE_MS = 8000;
 
 // Heat-leak correction for the inline tee sensors.
 // The thermistors sit in the dead-end third leg of brass barb tees. Heat from
@@ -384,12 +386,13 @@ const uint32_t TEMP_STALE_MS = 5000;
 const float ROOM_TEMP_C = 22.0;
 const float TEE_LEAK_K[numChannels] = {
     0.0, 0.0, 0.0, 0.0,     // T0 CT, T1 HT, T2 RM, T3 HI
-    0.033, 0.049, 0.0, 0.0, // T4 CI, T5 CO, T6 HO, T7 RO
+    0.033, 0.049, 0.0, 0.07, // T4 CI, T5 CO, T6 HO, T7 RO
 };
 
 // HTTP connect and read timeout per reader. A slow answer just stretches that
-// poll; readings stay valid for TEMP_STALE_MS.
-const uint16_t READER_TIMEOUT_MS = 2000;
+// poll; readings stay valid for TEMP_STALE_MS. The ESP32 resends a lost
+// connection request (SYN) after 3 s, so this is a bit longer than that.
+const uint16_t READER_TIMEOUT_MS = 3500;
 
 // time in millis() of each channel's last good reading, 0 = never
 uint32_t tempUpdatedMs[numChannels] = {};
@@ -400,42 +403,86 @@ float lastGoodTempC[numChannels];
 // per-reader status for logging
 uint32_t readerFailCount[numReaders] = {};
 
+// ==================================================
+// HTTP GET helper for the polling tasks
+// ==================================================
+//
+// HTTPClient reports every failed connect as -1 "connection refused", also a
+// connect that simply timed out. httpGetRetry() retries a connect that failed
+// quickly (well inside the timeout) once, right away. A connect that used up the
+// timeout is not retried, so a poll never takes much more than timeoutMs.
+
+const int HTTP_BAD_URL = -100; // http.begin() rejected the URL
+
+// Returns the HTTP status, or a negative HTTPClient error (or HTTP_BAD_URL).
+// On 200, body holds the reply. elapsedMs is the total time, retries included.
+int httpGetRetry( const String &url, uint16_t timeoutMs, String &body, uint32_t &elapsedMs, bool &retried ) {
+    const uint32_t t0 = millis();
+    int code = HTTP_BAD_URL;
+    retried = false;
+
+    for( int attempt = 0; attempt < 2; attempt++ ) {
+        WiFiClient client;
+        HTTPClient http;
+        const uint32_t tryStart = millis();
+
+        http.setConnectTimeout( timeoutMs );
+        http.setTimeout( timeoutMs );
+        http.setReuse( false ); // one request per connection
+
+        if( !http.begin( client, url ) ) {
+            code = HTTP_BAD_URL;
+            break;
+        }
+
+        code = http.GET();
+        if( code == HTTP_CODE_OK )
+            body = http.getString();
+        http.end();
+
+        const bool fastConnectFail = code == HTTPC_ERROR_CONNECTION_REFUSED && millis() - tryStart < timeoutMs / 2;
+        if( !fastConnectFail || attempt > 0 )
+            break;
+        retried = true;
+    }
+
+    elapsedMs = millis() - t0;
+    return code;
+}
+
+// Text for a failed httpGetRetry() result, for the log.
+String httpErrorText( int code, uint32_t elapsedMs, uint16_t timeoutMs ) {
+    if( code == HTTP_BAD_URL )
+        return "bad URL";
+    if( code == HTTPC_ERROR_CONNECTION_REFUSED )
+        return elapsedMs + 100 >= timeoutMs ? "connect timeout" : "connect failed";
+    if( code < 0 )
+        return HTTPClient::errorToString( code );
+    return String( "HTTP status " ) + code;
+}
+
 // Fetch one reader's /api/temps and copy its channels into tempC[].
 // Returns false if the reader could not be reached or parsed.
 bool pollReader( int reader ) {
-    WiFiClient client;
-    HTTPClient http;
     const uint32_t t0 = millis();
     // log the first few failures in a row, then every 30th
     const bool logIt = readerFailCount[reader] < 3 || readerFailCount[reader] % 30 == 0;
 
     String url = String( "http://" ) + READER_HOSTS[reader] + "/api/temps";
+    String body;
+    uint32_t ms;
+    bool retried;
 
-    http.setConnectTimeout( READER_TIMEOUT_MS );
-    http.setTimeout( READER_TIMEOUT_MS );
-    http.setReuse( false ); // one request per connection, the reader closes anyway
-
-    if( !http.begin( client, url ) ) {
-        if( logIt )
-            rlog.printf( "reader %s: bad URL %s\n", READER_HOSTS[reader], url.c_str() );
-        return false;
-    }
-
-    int code = http.GET();
+    const int code = httpGetRetry( url, READER_TIMEOUT_MS, body, ms, retried );
     if( code != HTTP_CODE_OK ) {
         if( logIt )
-            rlog.printf( "reader %s: GET failed after %lums: %d %s (my IP %s, gw %s, RSSI %d)\n",
-                         READER_HOSTS[reader], (unsigned long)( millis() - t0 ), code,
-                         code < 0 ? HTTPClient::errorToString( code ).c_str() : "HTTP status",
+            rlog.printf( "reader %s: GET failed after %lums%s: %d %s (my IP %s, gw %s, RSSI %d)\n",
+                         READER_HOSTS[reader], (unsigned long)ms, retried ? " and a retry" : "", code,
+                         httpErrorText( code, ms, READER_TIMEOUT_MS ).c_str(),
                          WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str(),
                          WiFi.RSSI() );
-        http.end();
         return false;
     }
-
-    // read the whole body first, so a short read shows up as a size problem
-    String body = http.getString();
-    http.end();
 
     // only keep the fields we use
     StaticJsonDocument<256> filter;
@@ -515,7 +562,7 @@ const char *FAN_HOST = "192.168.8.53";
 
 const int NUM_FANS = 4;
 const uint32_t FAN_POLL_MS = 2000;
-const uint16_t FAN_TIMEOUT_MS = 1500;
+const uint16_t FAN_TIMEOUT_MS = 3500; // > the ESP32's 3 s SYN resend
 // a reading older than this is shown as missing
 const uint32_t FAN_STALE_MS = 10000;
 
@@ -526,33 +573,20 @@ uint32_t fanFailCount = 0;
 
 // Fetch the fan controller's /status into fanRpm[] and fanDuty[].
 bool pollFans() {
-    WiFiClient client;
-    HTTPClient http;
     const bool logIt = fanFailCount < 3 || fanFailCount % 30 == 0;
 
     String url = String( "http://" ) + FAN_HOST + "/status";
+    String body;
+    uint32_t ms;
+    bool retried;
 
-    http.setConnectTimeout( FAN_TIMEOUT_MS );
-    http.setTimeout( FAN_TIMEOUT_MS );
-    http.setReuse( false );
-
-    if( !http.begin( client, url ) ) {
-        if( logIt )
-            rlog.printf( "fans %s: bad URL %s\n", FAN_HOST, url.c_str() );
-        return false;
-    }
-
-    int code = http.GET();
+    const int code = httpGetRetry( url, FAN_TIMEOUT_MS, body, ms, retried );
     if( code != HTTP_CODE_OK ) {
         if( logIt )
-            rlog.printf( "fans %s: GET failed: %d %s\n", FAN_HOST, code,
-                         code < 0 ? HTTPClient::errorToString( code ).c_str() : "HTTP status" );
-        http.end();
+            rlog.printf( "fans %s: GET failed after %lums%s: %d %s\n", FAN_HOST, (unsigned long)ms,
+                         retried ? " and a retry" : "", code, httpErrorText( code, ms, FAN_TIMEOUT_MS ).c_str() );
         return false;
     }
-
-    String body = http.getString();
-    http.end();
 
     StaticJsonDocument<128> filter;
     filter["fans"][0]["rpm"] = true;
@@ -621,7 +655,7 @@ void setupFanTask() {
 const char *POWER_HOST = "192.168.8.54";
 
 const uint32_t POWER_POLL_MS = 2000;
-const uint16_t POWER_TIMEOUT_MS = 1500;
+const uint16_t POWER_TIMEOUT_MS = 3500; // > the ESP32's 3 s SYN resend
 // a reading older than this is shown as missing
 const uint32_t POWER_STALE_MS = 10000;
 
@@ -635,40 +669,25 @@ char powerError[48] = "";
 
 // Fetch the power meter's /api/power into powerVolts, powerAmps and powerWatts.
 bool pollPower() {
-    WiFiClient client;
-    HTTPClient http;
     const bool logIt = powerFailCount < 3 || powerFailCount % 30 == 0;
 
     String url = String( "http://" ) + POWER_HOST + "/api/power";
+    String body;
+    uint32_t ms;
+    bool retried;
 
-    http.setConnectTimeout( POWER_TIMEOUT_MS );
-    http.setTimeout( POWER_TIMEOUT_MS );
-    http.setReuse( false );
-
-    if( !http.begin( client, url ) ) {
-        if( logIt )
-            rlog.printf( "power %s: bad URL %s\n", POWER_HOST, url.c_str() );
-        snprintf( powerError, sizeof( powerError ), "bad URL" );
-        return false;
-    }
-
-    int code = http.GET();
+    const int code = httpGetRetry( url, POWER_TIMEOUT_MS, body, ms, retried );
     if( code != HTTP_CODE_OK ) {
+        const String why = httpErrorText( code, ms, POWER_TIMEOUT_MS );
         if( logIt )
-            rlog.printf( "power %s: GET failed: %d %s\n", POWER_HOST, code,
-                         code < 0 ? HTTPClient::errorToString( code ).c_str() : "HTTP status" );
+            rlog.printf( "power %s: GET failed after %lums%s: %d %s\n", POWER_HOST, (unsigned long)ms,
+                         retried ? " and a retry" : "", code, why.c_str() );
         if( code == 404 )
             snprintf( powerError, sizeof( powerError ), "no /api/power (reflash meter)" );
-        else if( code < 0 )
-            snprintf( powerError, sizeof( powerError ), "%s", HTTPClient::errorToString( code ).c_str() );
         else
-            snprintf( powerError, sizeof( powerError ), "HTTP %d", code );
-        http.end();
+            snprintf( powerError, sizeof( powerError ), "%s", why.c_str() );
         return false;
     }
-
-    String body = http.getString();
-    http.end();
 
     StaticJsonDocument<256> doc;
     DeserializationError err = deserializeJson( doc, body );
@@ -4390,7 +4409,7 @@ void setup() {
                  (unsigned)( LittleFS.totalBytes() - LittleFS.usedBytes() ) );
 
     // enable/disable restoring graph data on startup
-    if( 0 ) {
+    if( 1 ) {
         rlog.println( "restoreGraphs started..." );
         bool restored = restoreGraphs( rbg, numChannels );
         rlog.println( "restoreGraphs finished." );
@@ -4404,6 +4423,10 @@ void setup() {
     
     // The temperatures come over Wi-Fi, so connect now instead of at the end of setup()
     WiFi.mode( WIFI_STA );
+    // Keep the radio awake. With the ESP32's default modem sleep the router
+    // holds our packets until the next beacon (75-300 ms ping), and a dropped
+    // one stalls a poll for the 3 s SYN resend.
+    WiFi.setSleep( false );
     WiFi.setAutoReconnect( true );
     wifiBegin();
     lastWiFiAttemptMs = millis();
