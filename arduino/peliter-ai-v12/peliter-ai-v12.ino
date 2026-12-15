@@ -364,6 +364,26 @@ const TempSource SENSOR_MAP[numChannels] = {
 // A reading older than this is treated as missing
 const uint32_t TEMP_STALE_MS = 5000;
 
+// Heat-leak correction for the inline tee sensors.
+// The thermistors sit in the dead-end third leg of brass barb tees. Heat from
+// the room leaks in through the brass, so each one reads a fixed fraction of
+// the gap to room temperature too warm:
+//     reading = water + k * (ROOM_TEMP_C - water)
+// which is undone here as
+//     water = (reading - k * ROOM_TEMP_C) / (1 - k)
+// k was measured on 2026-12-14 by switching the Peltiers off with the pumps
+// running (whole cold loop at one temperature) and letting it warm from -3 to
+// +13 C, with a spare thermistor in the room air: T4 3.3 %, T5 4.9 % (a second
+// run gave 3.4 % and 5.1 %), with no fixed offset. The hot-side tees run close
+// to room temperature, so their error is tiny and they are left at 0.
+// Being 3 C off on ROOM_TEMP_C moves T4/T5 by only about 0.1-0.15 C.
+// Set a channel's k to 0 to see its raw reading.
+const float ROOM_TEMP_C = 22.0;
+const float TEE_LEAK_K[numChannels] = {
+    0.0, 0.0, 0.0, 0.0,     // T0 CT, T1 HT, T2 RM, T3 HI
+    0.033, 0.049, 0.0, 0.0, // T4 CI, T5 CO, T6 HO, T7 RO
+};
+
 // HTTP connect and read timeout per reader. A slow answer just stretches that
 // poll; readings stay valid for TEMP_STALE_MS.
 const uint16_t READER_TIMEOUT_MS = 2000;
@@ -450,7 +470,9 @@ bool pollReader( int reader ) {
                 continue;
 
             if( ok ) {
-                const float t = c["temp_c"].as<float>();
+                const float raw = c["temp_c"].as<float>();
+                const float k = TEE_LEAK_K[i];
+                const float t = ( raw - k * ROOM_TEMP_C ) / ( 1.0f - k );
                 tempC[i] = t;
                 lastGoodTempC[i] = t;
                 tempUpdatedMs[i] = now - age;
@@ -848,7 +870,7 @@ void switchTask( void *parameter ) {
                 if( !controlStarted || isDisabled( i ) )
                     target[i] = 0.0f;
                 else
-                    target[i] = constrain( curDutyPercent, 0.0f, 100.0f );
+                    target[i] = isfinite( curDutyPercent ) ? constrain( curDutyPercent, 0.0f, 100.0f ) : 0.0f;
             }
             xSemaphoreGive( switchMutex );
 
@@ -1387,6 +1409,8 @@ static void loadSettings() {
     kD = readFloat( "kD", kD );
     kBias = readFloat( "kBias", kBias );
     curDutyPercent = readFloat( "curDutyPercent", curDutyPercent );
+    if( !isfinite( curDutyPercent ) )
+        curDutyPercent = 0; // never start from a saved NAN
 
     curEngine = readFloat( "Engine", curEngine );
 
@@ -3473,7 +3497,25 @@ void runEngine( logicEngine engine, char *engineName ) {
     // get temp first, setup will need it;
 
     curTemp = tempC[CH_TOWER];
-    
+
+    // No valid tower reading (reader late, Wi-Fi drop, sensor fault): cool at 0 %
+    // and don't feed NAN into the engine. A NAN in its filter never clears, and
+    // the switcher rejects "nan" duties, which tripped its failsafe on 2026-12-14.
+    // When the reading comes back the engine starts over from a clean setup.
+    static bool hadNan = false;
+    if( !isfinite( curTemp ) ) {
+        if( !hadNan )
+            rlog.printf( "%s %s: tower temp missing, duty 0 until it returns\n", tStr( now ), engineName );
+        hadNan = true;
+        curDutyPercent = 0;
+        return;
+    }
+    if( hadNan ) {
+        rlog.printf( "%s %s: tower temp back, restarting engine\n", tStr( now ), engineName );
+        hadNan = false;
+        needsSetup = true;
+    }
+
     // rounding
 	//    curTemp = roundf( curTemp * 100 ) / 100.0;
 
@@ -3495,7 +3537,7 @@ void runEngine( logicEngine engine, char *engineName ) {
 
     /* Call the actual engine and update the global curDutyPercent */
     float duty = engine( curTemp, oldTemp, error, deltaT );
-    curDutyPercent = constrain( duty, 0, 100 );
+    curDutyPercent = isfinite( duty ) ? constrain( duty, 0, 100 ) : 0;
 
     // I'm not really sure this matters, The switchTask wakes up on it's own pretty often
     // if( curDutyPercent != oldDutyPercent )

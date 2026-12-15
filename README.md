@@ -1,8 +1,31 @@
 # Vortex Cooler
+This is a project to create a platform to study and develop temperature control systems and to create the perfect beverage chiller along the way.  Originally this was a single project, but it became too large and complex to manage so it's been broken up into several smaller sub-projects.  To reduce wires all the components use WiFi to exchange information and to provide a web based portal for monitoring and control.  As one of the goals was a platform for developing and testing control systems it's convenient to have the controller of a running system setting on your desk. 
 
-## Vortex tank
+A minimum working chiller hardware requirements:
 
-The tank has three parts:
+- A cold tower - the cold side tower / pump
+- hot tank - the hot side tank / pump
+- peliter water block enclosure - enclosure that holds the water blocks and peliter modules
+- main controller - handles the PID controls / data collection from the other modules / graphs / GUI interface
+- adc/thermister reader - Reads the temperature from the 8 channels via an ADS1256 24 bit ADC and publishes the data via a WiFi portal
+- pwm switcher - Controls the output power to the peliters.  Receives commands over WiFi to set PWM duty percentage.
+
+The following sub-projects add additional features:
+
+- fan controller - Controls and monitors the fan speed of four 4-wire fans via WiFi.
+- power monitor - Monitors the voltage, amperage, and wattage used by the system and publishes the data via WiFi.
+
+There are several software sub-projects as well.
+
+The main controler uses a system of control modules.  There is currently static, bang-bang, standard pid, and my work in propgess contoler (custom).  There are also test modules and it's easy to add new ones. 
+
+The main controller 
+
+All of the sub projects have open source (GNU v3) firmware (Arduino) and enclosure (OpenScad) available. 
+
+## Vortex Cold Tower
+
+The tower has three parts:
 
 - **Lid**: a short piece of 5" OD clear acrylic tube with a printed bottom ring and top cap. It's hinged to the tank.
 - **Tank**: a 5" OD acrylic tube between a printed top ring and a base. The top ring has the tangential 1/4" NPT inlet. The base has a paraboloid drain funnel, and the pump's 1/2" NPT port screws straight into it.
@@ -14,6 +37,9 @@ The tank has three parts:
 
 The model is [`scad/vortex-tank.scad`](scad/vortex-tank.scad). It needs [BOSL2](https://github.com/BelfrySCAD/BOSL2) for the NPT threads. Choose what to render with the `part` setting, from the Customizer or the command line:
 
+I used 5" diameter 1/4" wall acylic tube because that's what I had on hand.  I cut a piece about 280mm long for the main tower and another around 80mm long for the lid. I then used aquarium silicone sealant to seal the top/bottom to the tube.  I liked the clear tube look, but it would be easy to just 3d print a tube.  All the 3d printed parts were make with Tinmorry PETG-GF because I like it.  You can use what you want.  I did spray some clear acrylic paint on the parts that stay wet, ie. the top/bottom of the tower/tank.
+
+The NTP ports need to have a tap run through them to clean up the printed theads.  Be careful to not cross thread the plastic threads and use plenty of PTFE thread tape.  If you take your time and are careful you can make leak free NPT joints.
 ```
 openscad -D 'part="tank_top_ring"' -o tank_top_ring.stl scad/vortex-tank.scad
 ```
@@ -34,7 +60,7 @@ The hinge is built into the tank top ring and the lid bottom ring, so nothing ne
 The pin runs just outside the wall, one knuckle radius below the tank's top face.
 The tank knuckles hang under that face. The lid knuckles reach down past it, on the outside of the tank wall.
 The lid swings from 0 to 180° without hitting anything.
-For the pin, use a 3 mm rod or an M3 screw, about 60 mm long.
+For the pin, use two M3x35 screws.
 
 | Closed | Open |
 |---|---|
@@ -63,6 +89,9 @@ The inlet boss on the tank top ring has a 45° ramp, so it also prints upside do
 | ![Lid parts](images/parts-lid.png) | ![Tank parts](images/parts-tank.png) | ![Stand parts](images/parts-stand.png) |
 
 ## Peltier frame
+You only need one frame style.  There are two in the scad folder.  My first version used 4 peliters and each had it's own pair of 40x40mm waterblocks and a NTC temperature sensor on each water block so the hot side and cold side temperatures of each peliter could be measured. The four hot tubes went into a 5 port manifold and the four cold tubes went into another manifold.  Thats a lot of wires, tubes and manifolds to manage and a lot of surface area for heat to move through. I put the whole thing in a box and filled the box with perlite for insulation.  It was big, messy and inefficent, but with two temperature sensors per peliter, a bad peliter was easy to detect.
+
+My second version was a much more streamlined version and it's the one I would recomend new build use.  It used a pair of 40x200mm water blocks and 5 peliter modules. Although I lost the ability to measure hot/cold temperatures on a per peliter basis, the performance was vastly superier.  The detection of a bad peliter now requires running a test procedure of basicly turning off all peliters except one and monitoring the system as you cycle through all the peliters.  
 
 [`scad/peltier-quad-single.scad`](scad/peltier-quad-single.scad) is a frame that holds a row of Peltier modules. Each module is sandwiched between two 40 mm water blocks, or between a water block and a copper plate or heat sink. Each half of the frame is a threaded plate with a water-block plate on top. A threaded plug screws into each 40 mm hole and presses that stack together. M3 screws through the pocket corners hold the two halves together. The bottom half has hex nut pockets and the top half has round screw-head pockets.
 
