@@ -1,4 +1,8 @@
 # Vortex Cooler
+![Vortex Cooler portal](images/portal.png)
+
+*Live controller portal*
+
 This is a project to create a platform to study and develop temperature control systems and to create the perfect beverage chiller along the way.  Originally this was a single project, but it became too large and complex to manage so it's been broken up into several smaller sub-projects.  To reduce wires all the components use WiFi to exchange information and to provide a web based portal for monitoring and control.  As one of the goals was a platform for developing and testing control systems it's convenient to have the controller of a running system setting on your desk. 
 
 A minimum working chiller hardware requirements:
