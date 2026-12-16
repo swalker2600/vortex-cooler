@@ -154,8 +154,9 @@ The cooler is run by the main controller in [`arduino/peliter-ai-v12`](arduino/p
 | [pwm-switcher](https://github.com/swalker2600/pwm-switcher) | 5-channel MOSFET PWM switch that drives the Peltiers | `192.168.8.52` |
 | [fan-controller-4ch](https://github.com/swalker2600/fan-controller-4ch) | 4-channel 4-wire PWM fan controller with RPM readout, for the radiator fans | `192.168.8.53` |
 | [power-meter](https://github.com/swalker2600/power-meter) | Wi-Fi DC power meter (INA228) | `192.168.8.54` |
+| [vreg-modbus](https://github.com/swalker2600/vreg-modbus) | Wi-Fi to Modbus bridge for a ZK-6522 buck regulator on the Peltier supply. Optional: the controller trims the supply voltage so the Peltiers run near 100 % duty | `192.168.8.55` |
 
-All of them use gateway and DNS `192.168.8.1` on a `/24` network. To use other addresses, change `STATIC_IP` at the top of each sketch, or set `USE_STATIC_IP` to 0 for DHCP. If you move a sub-project, also change its address in the main controller (`READER_HOSTS`, `SWITCHER_HOST`, `FAN_HOST` and `POWER_HOST`).
+All of them use gateway and DNS `192.168.8.1` on a `/24` network. To use other addresses, change `STATIC_IP` at the top of each sketch, or set `USE_STATIC_IP` to 0 for DHCP. If you move a sub-project, also change its address in the main controller (`READER_HOSTS`, `SWITCHER_HOST`, `FAN_HOST`, `POWER_HOST` and `VREG_HOST`).
 
 ### Board settings for the main controller
 

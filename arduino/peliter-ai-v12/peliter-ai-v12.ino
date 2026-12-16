@@ -31,6 +31,7 @@ see the bottom of this file for design notes
 #include "driver/ledc.h"
 #include <HTTPClient.h>
 #include <PNGenc.h>
+#include <new> // placement new for the PNG encoder
 #include <Preferences.h>
 #include <algorithm>
 #include <cstring>
@@ -81,7 +82,7 @@ GFXcanvas16 canvasHTML( 240, 240 );
 
 // Static IP. Set USE_STATIC_IP to 0 for DHCP.
 // Project address plan (192.168.8.x): main controller .50, thermistor reader .51,
-// pwm-switcher .52, fan controller .53, power meter .54.
+// pwm-switcher .52, fan controller .53, power meter .54, supply regulator .55.
 #define USE_STATIC_IP 1
 IPAddress STATIC_IP( 192, 168, 8, 50 );
 IPAddress STATIC_GATEWAY( 192, 168, 8, 1 );
@@ -91,6 +92,22 @@ IPAddress STATIC_DNS( 192, 168, 8, 1 );
 uint32_t lastWiFiAttemptMs = 0;
 bool httpServerStarted = false;
 constexpr uint32_t WIFI_RETRY_MS = 10000;
+
+// Network path watchdog. The link can die while the ESP32 still shows as
+// connected with a good RSSI: every board times out at once, and the
+// controller doesn't even answer ARP from the LAN, until the Wi-Fi is
+// reconnected. So when no board has answered for NET_DEAD_MS while Wi-Fi
+// is "connected", checkNetworkPath() reconnects. Every second try in a row
+// also turns the radio off and on, and the wait between tries grows. Any HTTP reply (even an error status)
+// counts as the network working, so one board being down doesn't trigger it.
+constexpr uint32_t NET_DEAD_MS = 10000;
+// time to wait after a reconnect before judging the path again
+constexpr uint32_t NET_RECOVER_MS = 15000;
+constexpr uint32_t NET_MAX_WAIT_MS = 5 * 60 * 1000;
+volatile uint32_t netLastOkMs = 0;    // millis() of the last HTTP reply from any board
+uint32_t netConnectedMs = 0;          // millis() when the web server last (re)started
+uint32_t netResetCount = 0;           // reconnects done by the watchdog
+uint32_t netResetsInRow = 0;          // since the last board answered
 
 // used to serve the html portal
 WebServer server( 80 );
@@ -190,7 +207,15 @@ struct rbufGraph *rbg[numChannels];
 constexpr size_t PNG_BUFFER_SIZE = 16 * 1024;
 
 // buffers to hold the graph images that are served via http
-static PNGENC pngEncoder;
+// The PNG encoder object holds its zlib state, about 47 KB. As a global it
+// sat in internal RAM, which left the Wi-Fi driver too little: internal free
+// RAM started near 35 KB, dropped another ~20 KB in the first two minutes
+// from TCP connection churn, and then the Wi-Fi couldn't get transmit
+// buffers ("could not send data: 12"), so every board timed out while the
+// link still showed as connected. So it lives in PSRAM. pngEnc() (next to
+// the PNG code below) is set up once in setup(), before any task uses it.
+static PNGENC *pngEncoderPtr = nullptr;
+
 uint8_t *pngBuffer[numChannels];
 size_t pngSize[numChannels];
 
@@ -512,6 +537,8 @@ int httpGetRetry( const String &url, uint16_t timeoutMs, String &body, uint32_t 
         if( code == HTTP_CODE_OK )
             body = http.getString();
         http.end();
+        if( code > 0 )
+            netLastOkMs = millis(); // a board answered, the network path works
 
         // any error that came back well inside the timeout (a refused or
         // dropped connection) is worth one more try; a timeout is not
@@ -1022,6 +1049,310 @@ void notifySwitchTask() {
         xTaskNotifyGive( switchTaskHandle );
 }
 
+// ==================================================
+// Supply voltage regulator (vreg-modbus)
+// ==================================================
+//
+// Optional. The Peltier supply can go through a ZK-6522 buck regulator,
+// reached over Wi-Fi through the vreg-modbus bridge
+// (https://github.com/swalker2600/vreg-modbus), which serves the readings at
+// http://<bridge>/api/state and takes /api/set?v=<volts>.
+//
+// Why: a Peltier pumps heat in proportion to its current but heats itself
+// with the square of it. PWM at duty d from a supply V gives the same average
+// current as a steady d*V, but with more self heating. So for the same
+// cooling it's better to run a lower voltage at nearly 100 % duty than a high
+// voltage at partial duty.
+//
+// What vregTask() does, every VREG_POLL_MS:
+//  - reads the regulator, and keeps a slow average of the engine's duty
+//    (curDutyPercent, time constant VREG_DUTY_TAU_S)
+//  - boost: the tower is more than VREG_BOOST_ERR_C over the set point and
+//    the duty is pinned at 100 %: raise the voltage VREG_BOOST_V_PER_S
+//  - every VREG_STEP_MS otherwise:
+//      average duty >= VREG_DUTY_HIGH and the tower is warm: up VREG_UP_STEP_V
+//      average duty <  VREG_DUTY_LOW, the coolers are working (above
+//      VREG_DUTY_ACTIVE) and the tower isn't warm: down VREG_DOWN_STEP_V
+//      in between: hold
+//  - always between VREG_V_MIN and VREG_V_MAX, and VREG_HEADROOM_V under the
+//    regulator's input voltage
+// As the voltage drops, the engine raises the duty to keep the temperature,
+// so the duty settles between VREG_DUTY_LOW and VREG_DUTY_HIGH.
+//
+// It only adjusts while "Auto supply voltage" is ticked on the web page, the
+// custom or PID engine is running (not while auto-tuning), the tower reading is
+// good, and the regulator answers with its output on and no protection trip.
+// Otherwise it leaves the voltage alone. It has no safety role: if the bridge
+// or regulator doesn't answer, the controller carries on at whatever voltage
+// the regulator has. There are no popups or faults for it, only log lines.
+// Leave VREG_HOST "" to turn it off.
+
+const char *VREG_HOST = "192.168.8.55";
+
+const uint32_t VREG_POLL_MS = 2000;
+const uint16_t VREG_TIMEOUT_MS = 1500;  // short: the task only waits on itself
+const uint32_t VREG_STALE_MS = 10000;   // older readings are shown as missing
+
+// voltage range for the automatic adjustment. VREG_V_MAX is the voltage you'd
+// run the Peltiers at without the regulator.
+const float VREG_V_MIN = 6.0f;
+const float VREG_V_MAX = 12.0f;
+const float VREG_HEADROOM_V = 1.0f;     // stay this far under the input voltage
+
+const float VREG_DUTY_TAU_S = 60.0f;    // duty averaging
+const float VREG_DUTY_HIGH = 97.0f;     // average duty above this: needs more volts
+const float VREG_DUTY_LOW = 88.0f;      // average duty below this: can do with fewer
+const float VREG_DUTY_ACTIVE = 5.0f;    // below this the coolers are idle, don't lower
+const float VREG_STEADY_ERR_C = 0.2f;   // tower more than this over the set point = warm
+const float VREG_BOOST_ERR_C = 1.0f;    // tower this far over, at 100 %: boost
+const uint32_t VREG_STEP_MS = 10000;    // time between normal steps
+const float VREG_UP_STEP_V = 0.10f;
+const float VREG_DOWN_STEP_V = 0.05f;
+const float VREG_BOOST_V_PER_S = 0.25f;
+
+extern bool tuning;  // set while the PID auto-tune runs
+
+bool vregAuto = true;  // "Auto supply voltage" on the web page, saved in Preferences
+
+volatile bool vregSeen = false;            // got at least one good reading
+volatile uint32_t vregUpdatedMs = 0;       // millis() of the last good poll
+volatile float vregVset = NAN, vregIset = NAN, vregVout = NAN, vregIout = NAN;
+volatile float vregPower = NAN, vregVin = NAN, vregTemp = NAN;
+volatile bool vregOutput = false, vregCC = false;
+volatile int vregProtect = 0;
+char vregProtectText[24] = "";
+char vregError[48] = "";                   // why the last poll or set failed
+char vregState[48] = "starting";           // what the adjustment is doing, for the web page
+volatile float vregDutyAvg = NAN;          // averaged engine duty, %
+volatile float vregTargetV = NAN;          // voltage the adjustment wants
+uint32_t vregFailCount = 0;
+bool vregNoReply = false;                  // the last request got no HTTP reply at all
+uint32_t vregNoReplyCount = 0;             // requests in a row with no HTTP reply
+uint32_t vregNextTryMs = 0;                // millis() of the next poll while backing off
+const uint32_t VREG_ABSENT_MIN_MS = 60000;
+const uint32_t VREG_ABSENT_MAX_MS = 5 * 60 * 1000;
+
+bool vregFresh() {
+    const uint32_t updated = vregUpdatedMs;
+    return updated != 0 && millis() - updated < VREG_STALE_MS;
+}
+
+// Parse a /api/state or /api/set reply into the vreg* readings.
+bool vregParse( const String &body ) {
+    StaticJsonDocument<1024> doc;
+    DeserializationError err = deserializeJson( doc, body );
+
+    if( err ) {
+        snprintf( vregError, sizeof( vregError ), "bad reply" );
+        return false;
+    }
+    if( !( doc["ok"] | false ) || doc["vset"].isNull() ) {
+        // the bridge answers, the regulator doesn't
+        const char *why = doc["error"] | "";
+        snprintf( vregError, sizeof( vregError ), "%s", why[0] ? why : "regulator not answering" );
+        return false;
+    }
+
+    vregVset = doc["vset"] | NAN;
+    vregIset = doc["iset"] | NAN;
+    vregVout = doc["vout"] | NAN;
+    vregIout = doc["iout"] | NAN;
+    vregPower = doc["power"] | NAN;
+    vregVin = doc["vin"] | NAN;
+    vregTemp = doc["temp"] | NAN;
+    vregOutput = doc["output"] | false;
+    vregCC = doc["cc"] | false;
+    vregProtect = doc["protect"] | 0;
+    snprintf( vregProtectText, sizeof( vregProtectText ), "%s", (const char *)( doc["protect_text"] | "" ) );
+    vregUpdatedMs = millis();
+    vregSeen = true;
+    vregError[0] = '\0';
+    return true;
+}
+
+// GET a vreg-modbus URL and parse the reply. path starts with "/".
+bool vregRequest( const String &path, bool logIt ) {
+    String url = String( "http://" ) + VREG_HOST + path;
+    String body;
+    uint32_t ms;
+    bool retried;
+
+    const int code = httpGetRetry( url, VREG_TIMEOUT_MS, body, ms, retried );
+    vregNoReply = code < 0;
+    // /api/set answers 502 with the state JSON when the regulator didn't take it
+    if( code != HTTP_CODE_OK && !( code == 502 && body.length() ) ) {
+        const String why = httpErrorText( code, ms, VREG_TIMEOUT_MS );
+        if( logIt )
+            rlog.printf( "vreg %s: GET %s failed after %lums%s: %d %s\n", VREG_HOST, path.c_str(), (unsigned long)ms,
+                         retried ? " and a retry" : "", code, why.c_str() );
+        snprintf( vregError, sizeof( vregError ), "%s", why.c_str() );
+        return false;
+    }
+
+    const bool ok = vregParse( body );
+    if( !ok && logIt )
+        rlog.printf( "vreg %s: %s: %s\n", VREG_HOST, path.c_str(), vregError );
+    if( code == 502 ) {
+        snprintf( vregError, sizeof( vregError ), "regulator didn't take the setting" );
+        return false;
+    }
+    return ok;
+}
+
+// Why the adjustment can't run now, or nullptr when it can.
+const char *vregIdleReason( float err ) {
+    if( !vregAuto )
+        return "auto off";
+    if( !vregFresh() )
+        return "no regulator";
+    if( !vregOutput )
+        return "regulator output off";
+    if( vregProtect != 0 )
+        return "regulator protection tripped";
+    if( !controlStarted )
+        return "control not started";
+    if( curEngine != 0 && curEngine != 2 )
+        return "only with the custom or PID engine";
+    if( tuning )
+        return "auto-tuning";
+    if( !isfinite( err ) )
+        return "no tower temperature";
+    return nullptr;
+}
+
+void vregTask( void *param ) {
+    (void)param;
+    uint32_t lastStepMs = millis();
+    uint32_t lastPollMs = millis();
+    const char *lastReason = "";
+
+    for( ;; ) {
+        vTaskDelay( pdMS_TO_TICKS( VREG_POLL_MS ) );
+        const uint32_t now = millis();
+        const float dt = ( now - lastPollMs ) / 1000.0f;
+        lastPollMs = now;
+
+        // average the duty whether or not the regulator answers
+        const float duty = controlStarted && isfinite( curDutyPercent ) ? curDutyPercent : 0.0f;
+        const float a = constrain( dt / VREG_DUTY_TAU_S, 0.0f, 1.0f );
+        vregDutyAvg = isfinite( vregDutyAvg ) ? vregDutyAvg + a * ( duty - vregDutyAvg ) : duty;
+
+        if( WiFi.status() != WL_CONNECTED )
+            continue;
+
+        // Polling an address nobody answers makes the controller's Wi-Fi
+        // drop out about once a minute (every board times out until the
+        // network watchdog reconnects). So once the bridge has stopped
+        // answering, try it only every VREG_ABSENT_MIN_MS, doubling up to
+        // VREG_ABSENT_MAX_MS, until it answers again.
+        if( (int32_t)( now - vregNextTryMs ) >= 0 ) {
+            const bool logIt = vregFailCount < 3 || vregFailCount % 30 == 0;
+            if( vregRequest( "/api/state", logIt ) ) {
+                if( vregFailCount >= 3 )
+                    rlog.printf( "vreg %s is back\n", VREG_HOST );
+                vregFailCount = 0;
+                vregNoReplyCount = 0;
+                vregNextTryMs = now;
+            } else {
+                if( ++vregFailCount == 3 )
+                    rlog.printf( "vreg %s is not answering\n", VREG_HOST );
+                if( vregNoReply ) {
+                    vregNoReplyCount++;
+                    if( vregNoReplyCount >= 3 ) {
+                        const uint32_t backoff = min<uint32_t>( VREG_ABSENT_MIN_MS << min<uint32_t>( vregNoReplyCount - 3, 3 ),
+                                                                VREG_ABSENT_MAX_MS );
+                        if( vregNoReplyCount == 3 )
+                            rlog.printf( "vreg %s: no reply, trying again every %lus or more\n", VREG_HOST,
+                                         (unsigned long)( backoff / 1000 ) );
+                        vregNextTryMs = now + backoff;
+                    }
+                } else {
+                    vregNoReplyCount = 0; // the bridge answered, only the regulator didn't
+                }
+            }
+        }
+
+        const float tower = tempC[CH_TOWER];
+        const float err = tower - setPointT;
+        const char *why = vregIdleReason( err );
+
+        if( why ) {
+            if( strcmp( why, lastReason ) != 0 )
+                rlog.printf( "vreg: not adjusting: %s\n", why );
+            lastReason = why;
+            snprintf( vregState, sizeof( vregState ), "idle: %s", why );
+            vregTargetV = NAN; // start again from the regulator's setting
+            lastStepMs = now;
+            continue;
+        }
+        if( lastReason[0] ) {
+            rlog.printf( "vreg: adjusting, regulator at %.2f V\n", (float)vregVset );
+            lastReason = "";
+        }
+
+        float vmax = VREG_V_MAX;
+        if( isfinite( vregVin ) && vregVin > 0 )
+            vmax = min( vmax, vregVin - VREG_HEADROOM_V );
+        vmax = max( vmax, VREG_V_MIN );
+
+        if( strncmp( vregState, "idle", 4 ) == 0 || strcmp( vregState, "starting" ) == 0 )
+            snprintf( vregState, sizeof( vregState ), "holding" );
+
+        float target = isfinite( vregTargetV ) ? vregTargetV : vregVset;
+        const char *step = nullptr; // set when this pass decides something
+
+        if( err > VREG_BOOST_ERR_C && duty >= 99.0f ) {
+            target += VREG_BOOST_V_PER_S * dt;
+            step = "boost";
+            lastStepMs = now;
+        } else if( now - lastStepMs >= VREG_STEP_MS ) {
+            lastStepMs = now;
+            const float avg = vregDutyAvg;
+            if( avg >= VREG_DUTY_HIGH && err > VREG_STEADY_ERR_C ) {
+                target += VREG_UP_STEP_V;
+                step = "raising";
+            } else if( avg < VREG_DUTY_LOW && avg > VREG_DUTY_ACTIVE && err < VREG_STEADY_ERR_C ) {
+                target -= VREG_DOWN_STEP_V;
+                step = "lowering";
+            } else {
+                step = "holding";
+            }
+        }
+
+        target = roundf( constrain( target, VREG_V_MIN, vmax ) * 100.0f ) / 100.0f;
+        vregTargetV = target;
+
+        if( step ) {
+            const bool up = step[0] == 'b' || step[0] == 'r';
+            if( up && target >= vmax )
+                snprintf( vregState, sizeof( vregState ), "at max %.2f V", vmax );
+            else if( step[0] == 'l' && target <= VREG_V_MIN )
+                snprintf( vregState, sizeof( vregState ), "at min %.2f V", VREG_V_MIN );
+            else
+                snprintf( vregState, sizeof( vregState ), "%s", step );
+        }
+
+        if( fabsf( target - vregVset ) >= 0.01f ) {
+            char path[32];
+            snprintf( path, sizeof( path ), "/api/set?v=%.2f", target );
+            if( vregRequest( path, true ) )
+                rlog.printf( "vreg: %s to %.2f V (duty avg %.1f%%, tower %+.2f C from set point)\n", vregState, target,
+                             (float)vregDutyAvg, err );
+        }
+    }
+}
+
+void setupVregTask() {
+    if( VREG_HOST[0] == '\0' ) {
+        rlog.println( "VREG_HOST not set, no supply voltage regulator" );
+        snprintf( vregState, sizeof( vregState ), "not set up" );
+        return;
+    }
+
+    if( xTaskCreate( vregTask, "vregTask", 6144, nullptr, 1, nullptr ) != pdPASS )
+        rlog.println( "Could not create vreg task" );
+}
+
 // The power indicator control
 
 void headerTask( void *prarm ) {
@@ -1526,6 +1857,7 @@ static void loadSettings() {
     curChannel = readInt( "curChannel", curChannel );
     curScale = readInt( "curScale", curScale );
     enableGraph = readBool( "enableGraph", enableGraph );
+    vregAuto = readBool( "vregAuto", vregAuto );
 
     if( curChannel < -1 || curChannel >= numChannels )
         curChannel = -1;
@@ -1573,6 +1905,7 @@ void saveSettings() {
     writeInt( "curChannel", curChannel );
     writeInt( "curScale", curScale );
     writeBool( "enableGraph", enableGraph );
+    writeBool( "vregAuto", vregAuto );
 
     for( int i = 0; i < NUM_COOLERS; i++ ) {
         char key[12];
@@ -1754,6 +2087,14 @@ static void handleGraph() {
     xSemaphoreGive( imageMutex[channel] );
 }
 
+static PNGENC &pngEnc() {
+    if( pngEncoderPtr == nullptr ) {
+        void *mem = heap_caps_malloc( sizeof( PNGENC ), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT );
+        pngEncoderPtr = mem ? new( mem ) PNGENC() : new PNGENC(); // internal RAM if there's no PSRAM
+    }
+    return *pngEncoderPtr;
+}
+
 static void createGraphImage( int channel ) {
     static int maxPngSize = 0;
 
@@ -1790,7 +2131,7 @@ static void createGraphImage( int channel ) {
         return;
     }
 
-    int rc = pngEncoder.open( pngBuffer[channel], PNG_BUFFER_SIZE );
+    int rc = pngEnc().open( pngBuffer[channel], PNG_BUFFER_SIZE );
     if( rc != PNG_SUCCESS ) {
         free( rgbLine );
         rlog.println( "Could not open PNG encoder" );
@@ -1798,7 +2139,7 @@ static void createGraphImage( int channel ) {
         return;
     }
 
-    rc = pngEncoder.encodeBegin( width, height, PNG_PIXEL_TRUECOLOR, 24, nullptr,
+    rc = pngEnc().encodeBegin( width, height, PNG_PIXEL_TRUECOLOR, 24, nullptr,
                                  6 ); // Compression level: 0–9
 
     if( rc == PNG_SUCCESS ) {
@@ -1815,14 +2156,14 @@ static void createGraphImage( int channel ) {
                 rgbLine[x * 3 + 2] = ( b5 << 3 ) | ( b5 >> 2 );
             }
 
-            rc = pngEncoder.addLine( rgbLine );
+            rc = pngEnc().addLine( rgbLine );
 
             if( ( y & 7 ) == 7 )
                 taskYIELD();
         }
     }
 
-    pngSize[channel] = pngEncoder.close();
+    pngSize[channel] = pngEnc().close();
     free( rgbLine );
 
     if( rc != PNG_SUCCESS || pngSize[channel] <= 0 || static_cast<size_t>( pngSize[channel] ) > PNG_BUFFER_SIZE ) {
@@ -1940,6 +2281,9 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
     #loops .powerVal.stale { fill: #f0a020; font-size: 15px; }
     #loopStats { display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; justify-content: center; margin-top: .4rem; }
     #loopStats b { font-weight: 600; }
+    #vregStats { display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; justify-content: center; margin-top: .4rem; color: #9fb3c8; }
+    #vregStats b { font-weight: 600; color: #edf2f7; }
+    #vregStats .warn { color: #f0a020; }
     .slope { color: #9fb3c8; font-size: .9em; margin-top: .2rem; }
   </style>
 </head>
@@ -2019,6 +2363,7 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       <g id="tags"></g>
     </svg>
     <div id="loopStats"></div>
+    <div id="vregStats"></div>
   </section>
 
   <section class="settings">
@@ -2039,6 +2384,7 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       <input id="curScale" type="number" step="1">
     </label>
     <label><input id="enableGraph" type="checkbox"> Enable graph</label>
+    <label title="Lower the Peltier supply voltage at steady state so the duty sits near 100 %, raise it when more cooling is needed (needs the vreg-modbus regulator)"><input id="vregAuto" type="checkbox"> Auto supply voltage</label>
   </section>
 
   <h3>Power Status</h3>
@@ -2296,6 +2642,36 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
   updatePower();
   setInterval(updatePower, 2000);
 
+  // supply regulator (vreg-modbus): one line under the diagram, hidden when not set up
+  async function updateVreg() {
+    let v = null;
+    try {
+      const r = await fetch('/api/vreg?t=' + Date.now(), {cache: 'no-store'});
+      if (r.ok) v = await r.json();
+    } catch (_) {}
+    const el = $('vregStats');
+    if (!v || v.enabled === false) { el.innerHTML = ''; return; }
+    const n = (x, d, u) => typeof x === 'number' ? x.toFixed(d) + ' ' + u : '--';
+    const span = (label, val, warn) =>
+      `<span${warn ? ' class="warn"' : ''}>${label}: <b>${val}</b></span>`;
+    if (!v.ok) {
+      el.innerHTML = span('Supply regulator', 'not answering' + (v.error ? ' (' + v.error + ')' : ''), true) +
+        span('Auto voltage', v.auto ? v.state : 'off');
+      return;
+    }
+    el.innerHTML =
+      span('Supply regulator', (v.output ? 'on' : 'off') + (v.output ? ', ' + (v.cc ? 'CC' : 'CV') : ''), !v.output) +
+      span('Set', n(v.vset, 2, 'V')) +
+      span('Out', n(v.vout, 2, 'V') + ' \u00b7 ' + n(v.iout, 2, 'A') + ' \u00b7 ' + n(v.power, 1, 'W')) +
+      span('In', n(v.vin, 2, 'V')) +
+      span('Temp', n(v.temp, 1, '\u00b0')) +
+      (v.protect ? span('Protection', v.protect_text, true) : '') +
+      span('Auto voltage', v.auto ? v.state : 'off') +
+      span('Avg duty', n(v.duty_avg, 1, '%'));
+  }
+  updateVreg();
+  setInterval(updateVreg, 2000);
+
   // links to the other boards' own web pages. Clicking a fan, the power box,
   // the Peltier block, the cooler power buttons or a temperature opens the
   // board that runs it.
@@ -2305,6 +2681,7 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       ['switcher', 'PWM switcher'],
       ['fans', 'Fan controller'],
       ['power', 'Power meter'],
+      ['vreg', 'Supply regulator'],
     ];
     // make the diagram parts open the board that controls them
     const open = (el, key) => {
@@ -2314,6 +2691,7 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
     };
     fanGroup.forEach(g => open(g, 'fans'));
     open($('power'), 'power');
+    open($('vregStats'), 'vreg');
     open($('peltier'), 'switcher');
     open($('powerSettings'), 'switcher');
     tagGroup.forEach(g => open(g, 'reader'));
@@ -2386,6 +2764,7 @@ function updateGraphView() {
       autoZoom: $('autoZoom').checked,
       curScale: Number($('curScale').value),
       enableGraph: $('enableGraph').checked,
+      vregAuto: $('vregAuto').checked,
       disableChan: Array.from({length: numCoolers}, (_, i) => $('disable' + i).checked)
     };
   }
@@ -2398,6 +2777,7 @@ function updateGraphView() {
     $('autoZoom').checked = s.autoZoom ?? true;
     $('curScale').value = s.curScale ?? 5;
     $('enableGraph').checked = s.enableGraph ?? true;
+    $('vregAuto').checked = s.vregAuto ?? true;
 
     if (Array.isArray(s.powerSetting)) buildCoolerControls(s.powerSetting.length);
     renderPowerSettings(s.powerSetting, s.dutySetting, s.switcherOk);
@@ -2578,6 +2958,7 @@ void setupWebServerRoutes() {
     server.on( "/api/slopes", HTTP_GET, handleSlopes );
     server.on( "/api/fans", HTTP_GET, handleFans );
     server.on( "/api/power", HTTP_GET, handlePower );
+    server.on( "/api/vreg", HTTP_GET, handleVreg );
     server.on( "/api/hosts", HTTP_GET, handleHosts );
     server.on( "/api/config", HTTP_GET, handleGetConfig );
     server.on( "/api/config", HTTP_POST, handlePostConfig );
@@ -2593,9 +2974,11 @@ void serviceWiFiAndWebServer() {
 
             rlog.println( "Web interface: http://" );
             rlog.println( WiFi.localIP() );
+            netConnectedMs = now;
         }
 
         server.handleClient();
+        checkNetworkPath( now );
     } else {
         if( httpServerStarted ) {
             server.stop();
@@ -2612,6 +2995,60 @@ void serviceWiFiAndWebServer() {
             wifiBegin();
         }
     }
+}
+
+// The network path watchdog (see NET_DEAD_MS). Called while Wi-Fi shows as
+// connected. Reconnects when no board has answered for NET_DEAD_MS, then
+// waits longer after each reconnect that didn't help.
+void checkNetworkPath( uint32_t now ) {
+    const uint32_t lastOk = netLastOkMs;
+    const bool answeredSince = lastOk != 0 && (int32_t)( lastOk - netConnectedMs ) > 0;
+    if( answeredSince && netResetsInRow ) {
+        rlog.printf( "Wi-Fi: boards answering again after %lu reset%s\n", (unsigned long)netResetsInRow,
+                     netResetsInRow == 1 ? "" : "s" );
+        netResetsInRow = 0;
+    }
+
+    // After a reset, wait longer each time (15, 30, 60 s .. 5 min), so a
+    // network with every board switched off isn't reset every few seconds
+    const uint32_t wait = netResetsInRow == 0 ? NET_DEAD_MS
+                                              : min<uint32_t>( NET_RECOVER_MS << min<uint32_t>( netResetsInRow - 1, 5 ), NET_MAX_WAIT_MS );
+    // judge from the later of the last reply and the last (re)connect
+    // Another task can stamp netLastOkMs after the caller read millis(), so
+    // `since` can be a little later than `now`. Count that as 0 elapsed, not
+    // as an unsigned wrap to 49 days.
+    const uint32_t since = answeredSince ? lastOk : netConnectedMs;
+    const int32_t elapsed = (int32_t)( now - since );
+    if( elapsed < (int32_t)wait )
+        return;
+
+    netResetCount++;
+    netResetsInRow++;
+    const bool radioOff = netResetsInRow % 2 == 0;
+    rlog.printf( "Wi-Fi: no board answered for %lus (RSSI %d, ch %d, BSSID %s, internal RAM free %u, min %u), %s "
+                 "(reset %lu)\n",
+                 (unsigned long)( elapsed / 1000 ), WiFi.RSSI(), WiFi.channel(), WiFi.BSSIDstr().c_str(),
+                 (unsigned)heap_caps_get_free_size( MALLOC_CAP_INTERNAL ),
+                 (unsigned)heap_caps_get_minimum_free_size( MALLOC_CAP_INTERNAL ),
+                 radioOff ? "restarting the radio" : "reconnecting", (unsigned long)netResetCount );
+
+    if( httpServerStarted ) {
+        server.stop();
+        httpServerStarted = false;
+    }
+    if( radioOff ) {
+        WiFi.disconnect( true );
+        WiFi.mode( WIFI_OFF );
+        delay( 200 );
+        WiFi.mode( WIFI_STA );
+        WiFi.setSleep( false );
+        WiFi.setAutoReconnect( true );
+    } else {
+        WiFi.disconnect();
+    }
+    wifiBegin();
+    lastWiFiAttemptMs = millis();
+    netConnectedMs = lastWiFiAttemptMs; // also set again once connected
 }
 
 // Start (or restart) the Wi-Fi connection, with the static address if enabled.
@@ -2723,6 +3160,54 @@ static void handlePower() {
     server.send( 200, "application/json", json );
 }
 
+// Supply regulator for the portal:
+// {"enabled":true,"ok":true,"auto":true,"state":"holding","vset":11.2,"vout":11.18,
+//  "iout":14.2,"power":158.8,"vin":24.1,"temp":38.5,"output":true,"cc":false,
+//  "protect":0,"protect_text":"ok","target_v":11.2,"duty_avg":91.5,"error":""}
+// the readings are null when unknown or stale.
+static void handleVreg() {
+    const bool ok = vregFresh();
+
+    auto num = []( bool ok, float x, int digits ) {
+        return ( ok && isfinite( x ) ) ? String( x, digits ) : String( "null" );
+    };
+
+    String json;
+    json.reserve( 360 );
+    json += "{\"enabled\":";
+    json += VREG_HOST[0] ? "true" : "false";
+    json += ",\"ok\":";
+    json += ok ? "true" : "false";
+    json += ",\"auto\":";
+    json += vregAuto ? "true" : "false";
+    json += ",\"state\":\"";
+    json += vregState;
+    json += "\",\"vset\":" + num( ok, vregVset, 2 );
+    json += ",\"iset\":" + num( ok, vregIset, 2 );
+    json += ",\"vout\":" + num( ok, vregVout, 2 );
+    json += ",\"iout\":" + num( ok, vregIout, 2 );
+    json += ",\"power\":" + num( ok, vregPower, 1 );
+    json += ",\"vin\":" + num( ok, vregVin, 2 );
+    json += ",\"temp\":" + num( ok, vregTemp, 1 );
+    json += ",\"output\":";
+    json += ok ? ( vregOutput ? "true" : "false" ) : "null";
+    json += ",\"cc\":";
+    json += ok ? ( vregCC ? "true" : "false" ) : "null";
+    json += ",\"protect\":";
+    json += ok ? String( (int)vregProtect ) : String( "null" );
+    json += ",\"protect_text\":\"";
+    json += ok ? vregProtectText : "";
+    json += "\",\"target_v\":" + num( true, vregTargetV, 2 );
+    json += ",\"duty_avg\":" + num( true, vregDutyAvg, 1 );
+    json += ",\"v_min\":" + String( VREG_V_MIN, 2 );
+    json += ",\"v_max\":" + String( VREG_V_MAX, 2 );
+    json += ",\"error\":\"";
+    json += vregError;
+    json += "\"}";
+
+    server.send( 200, "application/json", json );
+}
+
 // Addresses of the other boards, for the links at the top of the portal.
 static void handleHosts() {
     String json = "{\"reader\":\"";
@@ -2733,6 +3218,8 @@ static void handleHosts() {
     json += FAN_HOST;
     json += "\",\"power\":\"";
     json += POWER_HOST;
+    json += "\",\"vreg\":\"";
+    json += VREG_HOST;
     json += "\"}";
     server.send( 200, "application/json", json );
 }
@@ -2778,6 +3265,7 @@ static void handleGetConfig() {
     doc["curChannel"] = curChannel;
     doc["curScale"] = curScale;
     doc["enableGraph"] = enableGraph;
+    doc["vregAuto"] = vregAuto;
 
     doc["switcherOk"] = switcherOk;
     doc["curDutyPercent"] = curDutyPercent;
@@ -2821,6 +3309,7 @@ static void handlePostConfig() {
     autoZoom = doc["autoZoom"] | autoZoom;
     curScale = doc["curScale"] | curScale;
     enableGraph = doc["enableGraph"] | enableGraph;
+    vregAuto = doc["vregAuto"] | vregAuto;
 
     int requestedChannel = doc["curChannel"] | curChannel;
     curChannel = ( requestedChannel >= -1 && requestedChannel < numChannels ) ? requestedChannel : -1;
@@ -4599,6 +5088,8 @@ void setup() {
         }
     }
     
+    pngEnc(); // allocate the PNG encoder in PSRAM before any task can use it
+
     // The temperatures come over Wi-Fi, so connect now instead of at the end of setup()
     WiFi.mode( WIFI_STA );
     // Keep the radio awake. With the ESP32's default modem sleep the router
@@ -4620,6 +5111,7 @@ void setup() {
     setupRemoteTempTask();
     setupFanTask();
     setupPowerTask();
+    setupVregTask();
 
     // Start talking to the pwm-switcher right away. Until handleControl() has
     // run it sends 0 % to every cooler, which turns them off if this
@@ -5326,4 +5818,18 @@ to the page at /api/fans. FAN_HOST is the fan controller's address.
 The diagram also shows the volts, amps and watts going to the Peltiers, read
 from the power meter's /api/power by powerTask() every 2 seconds and served to
 the page at /api/power. POWER_HOST is the power meter's address.
+
+Dec 15, 2026
+
+Added optional control of a ZK-6522 buck regulator on the Peltier supply,
+through the vreg-modbus bridge (https://github.com/swalker2600/vreg-modbus)
+at VREG_HOST (.55). vregTask() lowers the supply voltage while the tower is
+steady so the duty sits between 88 and 97 %, and raises it when the duty is
+pinned at 100 % and the tower is warm. A Peltier's self heating goes with the
+square of its current, so a lower voltage at high duty cools more per watt
+than a high voltage at partial duty. See "Supply voltage regulator" above for
+the rules and limits (VREG_V_MIN 6 V, VREG_V_MAX 12 V). It's switched on and
+off by "Auto supply voltage" on the web page, and the regulator's readings
+are shown under the loop diagram (/api/vreg). It has no safety role: if the
+regulator doesn't answer, nothing else changes.
 */
