@@ -255,3 +255,51 @@ More ethanol also means a lower specific heat, so each litre carries less heat. 
 ## Filament choice
 
 I used PETG-GF. It handles water and ethanol well, it's UV stable, and it's fairly strong.
+
+## Peltier supply voltage test
+
+Run on 2026-12-16 to find which supply voltage cools the tank fastest and which uses the least energy. The tank was warmed to 15 °C with the coolers off, then pulled down to -3 °C with the Static engine and voltage control on, so the switcher stayed at 100 % and the regulator set a steady DC voltage. The voltage changed every 5 minutes in a shuffled order (6, 12, 8, 11, 7, 10, 9 V, repeated), so the tank's own cool-down cancels out. The cooling rate of the tower (T0) in each slice, skipping the first 90 s, was fitted against temperature for each voltage. The whole pulldown took 2 h 38 min.
+
+Cooling rate of the tower in °C per minute (negative is cooling, positive means the tank warmed). Power is at the power meter, after the regulator.
+
+| Volts | Watts | 12 °C | 8 °C | 4 °C | 0 °C | -2.5 °C |
+|---|---|---|---|---|---|---|
+| 6 | 56 | -0.25 | -0.15 | -0.05 | +0.06 | +0.12 |
+| 7 | 77 | -0.29 | -0.19 | -0.10 | 0.00 | +0.06 |
+| 8 | 102 | -0.35 | -0.25 | -0.15 | -0.05 | +0.01 |
+| 9 | 129 | -0.38 | -0.28 | -0.18 | -0.09 | -0.02 |
+| 10 | 160 | -0.41 | -0.32 | -0.23 | -0.14 | -0.08 |
+| 11 | 193 | -0.44 | -0.35 | -0.25 | -0.16 | -0.10 |
+| 12 | 230 | -0.47 | -0.37 | -0.28 | -0.18 | -0.12 |
+
+Energy per degree of cooling, Wh per °C (lower is better, "-" is not cooling):
+
+| Volts | 12 °C | 8 °C | 4 °C | 0 °C | -2.5 °C |
+|---|---|---|---|---|---|
+| 6 | 3.7 | 6.2 | 20.1 | - | - |
+| 7 | 4.5 | 6.7 | 13.4 | - | - |
+| 8 | 4.8 | 6.8 | 11.3 | 34.6 | - |
+| 9 | 5.6 | 7.6 | 11.7 | 25.3 | 93.0 |
+| 10 | 6.6 | 8.4 | 11.7 | 19.3 | 32.4 |
+| 11 | 7.3 | 9.3 | 12.7 | 20.3 | 32.1 |
+| 12 | 8.1 | 10.2 | 13.9 | 21.4 | 32.4 |
+
+What it shows:
+
+- **Higher voltage is faster at every temperature, up to 12 V.** No voltage in the range heated more than it cooled, but the gain shrinks: 11 to 12 V gives about 7 % more cooling for about 19 % more power. The point where more volts stop helping is above 12 V (under load the supply holds about 14.2 V, so about 13 V is the most this setup could test).
+- **The most efficient voltage depends on the tank temperature.** With a warm tank, low voltages use the least energy per degree. Near 0 °C and below, 10 to 12 V cost about the same, and lower voltages can't get there.
+- **Holding -3 °C needs at least about 9 V.** The lowest tower temperature each voltage can hold: 6 V about 2 °C, 7 V about 0 °C, 8 V about -2 °C, 9 V about -3.4 °C. 10 to 12 V reach well below -3 °C (extrapolated past the data).
+
+This is a single run. The temperatures were logged from the controller's `/values` endpoint, which rounded them to 0.1 °C (the sensors themselves resolve far finer), so each 5-minute slope is a little noisy; fitting many slices per voltage smooths that out. The script, the raw log (one row every 10 s) and the fitted tables are in [`tests/`](tests/): [`sweep.py`](tests/sweep.py), [`sweep-2026-12-16.csv`](tests/sweep-2026-12-16.csv) and [`sweep-2026-12-16-summary.txt`](tests/sweep-2026-12-16-summary.txt).
+
+## PWM vs voltage control (A/B test)
+
+Run on 2026-12-16 and 17 to compare the two ways of setting the Peltier power: PWM, where the switcher chops the supply voltage, and voltage control, where the switcher stays at 100 % and the regulator sets a steady DC voltage.
+
+- **Holding temperature: voltage control uses less energy.** Over the overnight hold, voltage control used 68 Wh, against 84 and 88 Wh for the two PWM legs. That's about 20 % less energy at part load.
+- **Pulldown speed: no clear winner yet.** The first pulldown wrongly compared voltage control at 12 V against PWM at 11 V, so it doesn't count. The rerun with voltage control capped at 11 V was inconclusive because the room was warmer: its pulldowns took 158 and 115 min, against 98 and 87 min for the PWM legs, and its holds used about 91 Wh at 93 to 98 % duty. With an 11 V cap, voltage control behaves like PWM during a pulldown, since both run at full power.
+- **12 V cools faster than 11 V**, especially below 0 °C (see the supply voltage test above).
+
+Recommendation: set the maximum supply voltage to 12 V and turn voltage control on.
+
+A clean speed comparison would need alternating legs at the same time of day, plus a room temperature sensor.
