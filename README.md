@@ -154,7 +154,7 @@ The cooler is run by the main controller in [`arduino/peliter-ai-v12`](arduino/p
 | [pwm-switcher](https://github.com/swalker2600/pwm-switcher) | 5-channel MOSFET PWM switch that drives the Peltiers | `192.168.8.52` |
 | [fan-controller-4ch](https://github.com/swalker2600/fan-controller-4ch) | 4-channel 4-wire PWM fan controller with RPM readout, for the radiator fans | `192.168.8.53` |
 | [power-meter](https://github.com/swalker2600/power-meter) | Wi-Fi DC power meter (INA228) | `192.168.8.54` |
-| [vreg-modbus](https://github.com/swalker2600/vreg-modbus) | Wi-Fi to Modbus bridge for a ZK-6522 buck regulator on the Peltier supply. Optional: the controller trims the supply voltage so the Peltiers run near 100 % duty | `192.168.8.55` |
+| [vreg-modbus](https://github.com/swalker2600/vreg-modbus) | Wi-Fi to Modbus bridge for a ZK-6522 buck regulator on the Peltier supply. Optional: the controller trims the supply voltage so the Peltiers run near 100 % duty. "Voltage control" (web page, or `vregVctl` in `/api/config`) instead runs the switcher at 100 % and sets the power with the voltage alone, for A/B comparisons with PWM | `192.168.8.55` |
 
 All of them use gateway and DNS `192.168.8.1` on a `/24` network. To use other addresses, change `STATIC_IP` at the top of each sketch, or set `USE_STATIC_IP` to 0 for DHCP. If you move a sub-project, also change its address in the main controller (`READER_HOSTS`, `SWITCHER_HOST`, `FAN_HOST`, `POWER_HOST` and `VREG_HOST`).
 
@@ -177,3 +177,39 @@ arduino-cli compile --upload -p /dev/ttyUSB0 arduino/peliter-ai-v12
 ```
 
 Every sketch reads its Wi-Fi network from a `secrets.h` next to the sketch. Copy `secrets.h.example` to `secrets.h` and fill in `WIFI_SSID` and `WIFI_PASSWORD`. `secrets.h` is in `.gitignore`, so it is never committed.
+
+## Peltier supply voltage test
+
+Run on 2026-12-16 to find which supply voltage cools the tank fastest and which uses the least energy. The tank was warmed to 15 °C with the coolers off, then pulled down to -3 °C with the Static engine and voltage control on, so the switcher stayed at 100 % and the regulator set a steady DC voltage. The voltage changed every 5 minutes in a shuffled order (6, 12, 8, 11, 7, 10, 9 V, repeated), so the tank's own cool-down cancels out. The cooling rate of the tower (T0) in each slice, skipping the first 90 s, was fitted against temperature for each voltage. The whole pulldown took 2 h 38 min.
+
+Cooling rate of the tower in °C per minute (negative is cooling, positive means the tank warmed). Power is at the power meter, after the regulator.
+
+| Volts | Watts | 12 °C | 8 °C | 4 °C | 0 °C | -2.5 °C |
+|---|---|---|---|---|---|---|
+| 6 | 56 | -0.25 | -0.15 | -0.05 | +0.06 | +0.12 |
+| 7 | 77 | -0.29 | -0.19 | -0.10 | 0.00 | +0.06 |
+| 8 | 102 | -0.35 | -0.25 | -0.15 | -0.05 | +0.01 |
+| 9 | 129 | -0.38 | -0.28 | -0.18 | -0.09 | -0.02 |
+| 10 | 160 | -0.41 | -0.32 | -0.23 | -0.14 | -0.08 |
+| 11 | 193 | -0.44 | -0.35 | -0.25 | -0.16 | -0.10 |
+| 12 | 230 | -0.47 | -0.37 | -0.28 | -0.18 | -0.12 |
+
+Energy per degree of cooling, Wh per °C (lower is better, "-" is not cooling):
+
+| Volts | 12 °C | 8 °C | 4 °C | 0 °C | -2.5 °C |
+|---|---|---|---|---|---|
+| 6 | 3.7 | 6.2 | 20.1 | - | - |
+| 7 | 4.5 | 6.7 | 13.4 | - | - |
+| 8 | 4.8 | 6.8 | 11.3 | 34.6 | - |
+| 9 | 5.6 | 7.6 | 11.7 | 25.3 | 93.0 |
+| 10 | 6.6 | 8.4 | 11.7 | 19.3 | 32.4 |
+| 11 | 7.3 | 9.3 | 12.7 | 20.3 | 32.1 |
+| 12 | 8.1 | 10.2 | 13.9 | 21.4 | 32.4 |
+
+What it shows:
+
+- **Higher voltage is faster at every temperature, up to 12 V.** No voltage in the range heated more than it cooled, but the gain shrinks: 11 to 12 V gives about 7 % more cooling for about 19 % more power. The point where more volts stop helping is above 12 V (under load the supply holds about 14.2 V, so about 13 V is the most this setup could test).
+- **The most efficient voltage depends on the tank temperature.** With a warm tank, low voltages use the least energy per degree. Near 0 °C and below, 10 to 12 V cost about the same, and lower voltages can't get there.
+- **Holding -3 °C needs at least about 9 V.** The lowest tower temperature each voltage can hold: 6 V about 2 °C, 7 V about 0 °C, 8 V about -2 °C, 9 V about -3.4 °C. 10 to 12 V reach well below -3 °C (extrapolated past the data).
+
+This is a single run, and the tower sensor reads in 0.1 °C steps. The script, the raw log (one row every 10 s) and the fitted tables are in [`tests/`](tests/): [`sweep.py`](tests/sweep.py), [`sweep-2026-12-16.csv`](tests/sweep-2026-12-16.csv) and [`sweep-2026-12-16-summary.txt`](tests/sweep-2026-12-16-summary.txt).
