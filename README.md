@@ -1,31 +1,30 @@
 # Vortex Cooler
+
 ![Vortex Cooler portal](images/portal.png)
 
 *Live controller portal*
 
-This is a project to create a platform to study and develop temperature control systems and to create the perfect beverage chiller along the way.  Originally this was a single project, but it became too large and complex to manage so it's been broken up into several smaller sub-projects.  To reduce wires all the components use WiFi to exchange information and to provide a web based portal for monitoring and control.  As one of the goals was a platform for developing and testing control systems it's convenient to have the controller of a running system setting on your desk. 
+This is a project to create a platform to study and develop temperature control systems, and to create the perfect beverage chiller along the way. Originally this was a single project, but it became too large and complex to manage, so it's been broken up into several smaller sub-projects. To reduce wiring, all the components use Wi-Fi to exchange information and to provide a web-based portal for monitoring and control. As one of the goals was a platform for developing and testing control systems, it's convenient to have the controller of a running system sitting on your desk.
 
-A minimum working chiller hardware requirements:
+The minimum hardware for a working chiller:
 
-- A cold tower - the cold side tower / pump
-- hot tank - the hot side tank / pump
-- peliter water block enclosure - enclosure that holds the water blocks and peliter modules
-- main controller - handles the PID controls / data collection from the other modules / graphs / GUI interface
-- adc/thermister reader - Reads the temperature from the 8 channels via an ADS1256 24 bit ADC and publishes the data via a WiFi portal
-- pwm switcher - Controls the output power to the peliters.  Receives commands over WiFi to set PWM duty percentage.
+- **Cold tower**: the cold-side tower and pump.
+- **Hot tank**: the hot-side tank and pump.
+- **Peltier water block enclosure**: holds the water blocks and Peltier modules.
+- **Main controller**: handles the PID control, data collection from the other modules, graphs and the GUI.
+- **ADC/thermistor reader**: reads the temperatures from 8 channels with an ADS1256 24-bit ADC and publishes the data on a Wi-Fi portal.
+- **PWM switcher**: controls the output power to the Peltiers. It receives commands over Wi-Fi to set the PWM duty percentage.
 
-The following sub-projects add additional features:
+The following sub-projects add extra features:
 
-- fan controller - Controls and monitors the fan speed of four 4-wire fans via WiFi.
-- power monitor - Monitors the voltage, amperage, and wattage used by the system and publishes the data via WiFi.
+- **Fan controller**: controls and monitors the speed of four 4-wire fans over Wi-Fi.
+- **Power monitor**: monitors the voltage, current and wattage used by the system and publishes the data over Wi-Fi.
 
 There are several software sub-projects as well.
 
-The main controler uses a system of control modules.  There is currently static, bang-bang, standard pid, and my work in propgess contoler (custom).  There are also test modules and it's easy to add new ones. 
+The main controller uses a system of control modules. There are currently static, bang-bang, standard PID and my work-in-progress controller (custom). There are also test modules, and it's easy to add new ones.
 
-The main controller 
-
-All of the sub projects have open source (GNU v3) firmware (Arduino) and enclosure (OpenScad) available. 
+All of the sub-projects have open source (GNU GPL v3) firmware (Arduino) and enclosures (OpenSCAD) available.
 
 ## Vortex Cold Tower
 
@@ -39,12 +38,13 @@ The tower has three parts:
 |---|---|
 | ![Assembly, lid closed](images/assembly-closed.png) | ![Assembly, lid open](images/assembly-open.png) |
 
+I used 5" diameter acrylic tube with a 1/4" wall because that's what I had on hand. I cut a piece about 280 mm long for the main tower and another about 80 mm long for the lid. I then used aquarium silicone sealant to seal the top and bottom to the tube. I like the clear tube look, but it would be easy to just 3D print a tube. All the 3D printed parts were made with Tinmorry PETG-GF because I like it. You can use what you want. I did spray some clear acrylic paint on the parts that stay wet, i.e. the top and bottom of the tower and tank.
+
+The NPT ports need to have a tap run through them to clean up the printed threads. Be careful not to cross-thread the plastic threads, and use plenty of PTFE thread tape. If you take your time and are careful, you can make leak-free NPT joints.
+
 The model is [`scad/vortex-tank.scad`](scad/vortex-tank.scad). It needs [BOSL2](https://github.com/BelfrySCAD/BOSL2) for the NPT threads. Choose what to render with the `part` setting, from the Customizer or the command line:
 
-I used 5" diameter 1/4" wall acylic tube because that's what I had on hand.  I cut a piece about 280mm long for the main tower and another around 80mm long for the lid. I then used aquarium silicone sealant to seal the top/bottom to the tube.  I liked the clear tube look, but it would be easy to just 3d print a tube.  All the 3d printed parts were make with Tinmorry PETG-GF because I like it.  You can use what you want.  I did spray some clear acrylic paint on the parts that stay wet, ie. the top/bottom of the tower/tank.
-
-The NTP ports need to have a tap run through them to clean up the printed theads.  Be careful to not cross thread the plastic threads and use plenty of PTFE thread tape.  If you take your time and are careful you can make leak free NPT joints.
-```
+```sh
 openscad -D 'part="tank_top_ring"' -o tank_top_ring.stl scad/vortex-tank.scad
 ```
 
@@ -93,9 +93,10 @@ The inlet boss on the tank top ring has a 45° ramp, so it also prints upside do
 | ![Lid parts](images/parts-lid.png) | ![Tank parts](images/parts-tank.png) | ![Stand parts](images/parts-stand.png) |
 
 ## Peltier frame
-You only need one frame style.  There are two in the scad folder.  My first version used 4 peliters and each had it's own pair of 40x40mm waterblocks and a NTC temperature sensor on each water block so the hot side and cold side temperatures of each peliter could be measured. The four hot tubes went into a 5 port manifold and the four cold tubes went into another manifold.  Thats a lot of wires, tubes and manifolds to manage and a lot of surface area for heat to move through. I put the whole thing in a box and filled the box with perlite for insulation.  It was big, messy and inefficent, but with two temperature sensors per peliter, a bad peliter was easy to detect.
 
-My second version was a much more streamlined version and it's the one I would recomend new build use.  It used a pair of 40x200mm water blocks and 5 peliter modules. Although I lost the ability to measure hot/cold temperatures on a per peliter basis, the performance was vastly superier.  The detection of a bad peliter now requires running a test procedure of basicly turning off all peliters except one and monitoring the system as you cycle through all the peliters.  
+You only need one frame style. There are two in the `scad` folder. My first version used 4 Peltiers, and each had its own pair of 40 × 40 mm water blocks with an NTC temperature sensor on each water block, so the hot-side and cold-side temperatures of each Peltier could be measured. The four hot tubes went into a 5-port manifold and the four cold tubes went into another manifold. That's a lot of wires, tubes and manifolds to manage, and a lot of surface area for heat to move through. I put the whole thing in a box and filled the box with perlite for insulation. It was big, messy and inefficient, but with two temperature sensors per Peltier, a bad Peltier was easy to detect.
+
+My second version was much more streamlined, and it's the one I would recommend for new builds. It uses a pair of 40 × 200 mm water blocks and 5 Peltier modules. Although I lost the ability to measure hot and cold temperatures for each Peltier, the performance was vastly superior. Detecting a bad Peltier now means running a test: turn off every Peltier except one, and monitor the system as you cycle through all the Peltiers.
 
 [`scad/peltier-quad-single.scad`](scad/peltier-quad-single.scad) is a frame that holds a row of Peltier modules. Each module is sandwiched between two 40 mm water blocks, or between a water block and a copper plate or heat sink. Each half of the frame is a threaded plate with a water-block plate on top. A threaded plug screws into each 40 mm hole and presses that stack together. M3 screws through the pocket corners hold the two halves together. The bottom half has hex nut pockets and the top half has round screw-head pockets.
 
@@ -172,44 +173,85 @@ The main controller needs these settings in the Arduino IDE's **Tools** menu. Th
 
 The same settings are saved in [`sketch.yaml`](arduino/peliter-ai-v12/sketch.yaml), which `arduino-cli` uses when you compile from the command line:
 
-```
+```sh
 arduino-cli compile --upload -p /dev/ttyUSB0 arduino/peliter-ai-v12
 ```
 
 Every sketch reads its Wi-Fi network from a `secrets.h` next to the sketch. Copy `secrets.h.example` to `secrets.h` and fill in `WIFI_SSID` and `WIFI_PASSWORD`. `secrets.h` is in `.gitignore`, so it is never committed.
 
-## Peltier supply voltage test
+## Things I've learned along the way
 
-Run on 2026-12-16 to find which supply voltage cools the tank fastest and which uses the least energy. The tank was warmed to 15 °C with the coolers off, then pulled down to -3 °C with the Static engine and voltage control on, so the switcher stayed at 100 % and the regulator set a steady DC voltage. The voltage changed every 5 minutes in a shuffled order (6, 12, 8, 11, 7, 10, 9 V, repeated), so the tank's own cool-down cancels out. The cooling rate of the tower (T0) in each slice, skipping the first 90 s, was fitted against temperature for each voltage. The whole pulldown took 2 h 38 min.
+- Using individual 40 × 40 mm water blocks and a manifold creates too much surface area for heat to leak in. It's better to have one large water block (40 × 200 mm) for each of the cold and hot sides.
+- Using DC voltage regulation is better than a PWM-chopped voltage.
+- Insulation is the real key. Anything that touches the cold side should be insulated. If you can touch it and it's cold, it should be insulated: hoses and fittings too. Wrapping even 1/4" foam around the cold tank makes a noticeable difference.
+- The 12-bit ADCs on the ESP32-S3 can be used, but it takes a lot of work to turn their readings into stable temperatures with 0.01 °C resolution. The ADS1256 ADC board can read stable temperatures with 0.001 °C resolution.
+- Use a large fixed resistor with the NTC temperature sensors. You want your best accuracy near 0 °C, and something around 37 kΩ works well.
+- PID control is only as good as the data you feed it. Give it stable, accurate temperature data every second.
+- Use stainless steel fittings. Brass fittings are cheaper, but copper radiators are not. If you use aluminum radiators, you can't use brass or copper fittings.
 
-Cooling rate of the tower in °C per minute (negative is cooling, positive means the tank warmed). Power is at the power meter, after the regulator.
+## Insulation materials
 
-| Volts | Watts | 12 °C | 8 °C | 4 °C | 0 °C | -2.5 °C |
-|---|---|---|---|---|---|---|
-| 6 | 56 | -0.25 | -0.15 | -0.05 | +0.06 | +0.12 |
-| 7 | 77 | -0.29 | -0.19 | -0.10 | 0.00 | +0.06 |
-| 8 | 102 | -0.35 | -0.25 | -0.15 | -0.05 | +0.01 |
-| 9 | 129 | -0.38 | -0.28 | -0.18 | -0.09 | -0.02 |
-| 10 | 160 | -0.41 | -0.32 | -0.23 | -0.14 | -0.08 |
-| 11 | 193 | -0.44 | -0.35 | -0.25 | -0.16 | -0.10 |
-| 12 | 230 | -0.47 | -0.37 | -0.28 | -0.18 | -0.12 |
+Thermal conductivity (k) of common materials, from the best insulator to the worst. The ethanol and water mix values are approximate, by weight, at about 20 °C.
 
-Energy per degree of cooling, Wh per °C (lower is better, "-" is not cooling):
+| Material | k (W/m·K) |
+|---|---|
+| Vacuum (with radiation still getting through) | ~0 by conduction |
+| Polyurethane foam (rigid) | 0.022–0.028 |
+| Air (still) | 0.026 |
+| Styrofoam (XPS / EPS) | 0.029–0.038 |
+| Packing foam (polyethylene) | 0.035–0.045 |
+| Perlite (loose fill) | 0.04–0.06 |
+| PETG 25% concentric | 0.057 |
+| PETG 25% gyroid / Hilbert | 0.074 |
+| PETG 25% rectilinear | 0.083 |
+| PETG 25% honeycomb | 0.090 |
+| Wood (pine, across the grain) | 0.12 |
+| PLA (solid) | 0.13 |
+| PETG 40% grid | 0.131 |
+| PETG 40% honeycomb | 0.134 |
+| PETG 60% grid | 0.145 |
+| PETG 60% honeycomb | 0.148 |
+| PETG 80% grid | 0.157 |
+| ABS (solid) | 0.17 |
+| ASA (solid) | 0.17 |
+| Wood (oak, across the grain) | 0.17 |
+| PETG 80% honeycomb | 0.175 |
+| Acrylic (PMMA) | 0.19 |
+| TPU (solid) | 0.19–0.21 |
+| PETG (solid) | 0.20 |
+| Polycarbonate (solid) | 0.20 |
+| Nylon (solid) | 0.25 |
+| 60% ethanol / water | ~0.29 |
+| 40% ethanol / water | ~0.38 |
+| 20% ethanol / water | ~0.48 |
+| Water | 0.60 |
+| Glass (soda-lime) | 0.8–1.0 |
+| Brass | 110 |
+| Aluminum | 205–237 |
+| Copper | 385–400 |
 
-| Volts | 12 °C | 8 °C | 4 °C | 0 °C | -2.5 °C |
-|---|---|---|---|---|---|
-| 6 | 3.7 | 6.2 | 20.1 | - | - |
-| 7 | 4.5 | 6.7 | 13.4 | - | - |
-| 8 | 4.8 | 6.8 | 11.3 | 34.6 | - |
-| 9 | 5.6 | 7.6 | 11.7 | 25.3 | 93.0 |
-| 10 | 6.6 | 8.4 | 11.7 | 19.3 | 32.4 |
-| 11 | 7.3 | 9.3 | 12.7 | 20.3 | 32.1 |
-| 12 | 8.1 | 10.2 | 13.9 | 21.4 | 32.4 |
+The infill figures are for the infill alone. Perimeters and skins push a real part closer to the solid value.
 
-What it shows:
+## Food-grade coolant for sub-zero cooling
 
-- **Higher voltage is faster at every temperature, up to 12 V.** No voltage in the range heated more than it cooled, but the gain shrinks: 11 to 12 V gives about 7 % more cooling for about 19 % more power. The point where more volts stop helping is above 12 V (under load the supply holds about 14.2 V, so about 13 V is the most this setup could test).
-- **The most efficient voltage depends on the tank temperature.** With a warm tank, low voltages use the least energy per degree. Near 0 °C and below, 10 to 12 V cost about the same, and lower voltages can't get there.
-- **Holding -3 °C needs at least about 9 V.** The lowest tower temperature each voltage can hold: 6 V about 2 °C, 7 V about 0 °C, 8 V about -2 °C, 9 V about -3.4 °C. 10 to 12 V reach well below -3 °C (extrapolated past the data).
+I did some research to find a sub-zero coolant that wouldn't be harmful if swallowed in small quantities. The best I found was good old-fashioned moonshine. It will keep your system from freezing, it has antiseptic qualities, and it's harmless in small quantities. Below 50% it can't burn, and there's no reason you would need anything that strong anyway.
 
-This is a single run. The temperatures were logged from the controller's `/values` endpoint, which rounded them to 0.1 °C (the sensors themselves resolve far finer), so each 5-minute slope is a little noisy; fitting many slices per voltage smooths that out. The script, the raw log (one row every 10 s) and the fitted tables are in [`tests/`](tests/): [`sweep.py`](tests/sweep.py), [`sweep-2026-12-16.csv`](tests/sweep-2026-12-16.csv) and [`sweep-2026-12-16-summary.txt`](tests/sweep-2026-12-16-summary.txt).
+Here are the freezing points, by weight. Values are approximate, and real mixes turn slushy a few degrees before they freeze solid.
+
+| Ethanol / water (by weight) | Freezing point |
+|---|---|
+| 0% (water) | 0 °C |
+| 10% | about -4 °C |
+| 20% | about -11 °C |
+| 30% | about -19 °C |
+| 40% | about -29 °C |
+| 60% | about -44 °C |
+| 100% (ethanol) | -114 °C |
+
+For a tank held around -3 °C, 10 to 15% is enough. 20% gives a comfortable margin against local freezing on the cold plates.
+
+More ethanol also means a lower specific heat, so each litre carries less heat. A 20 to 30% mix is a good compromise if you only need protection down to about -10 to -20 °C.
+
+## Filament choice
+
+I used PETG-GF. It handles water and ethanol well, it's UV stable, and it's fairly strong.
