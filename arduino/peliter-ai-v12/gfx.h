@@ -151,11 +151,11 @@ void drawLabel( Gfx &gfx, float currentValue, float dataMin, float dataMax, int1
         else
             textPosY = y + BORDER;
     }
-    
+
     if( yCenter == LINE ) {
-    	textPosY = y - textH/2;
+        textPosY = y - textH / 2;
     }
-    
+
     gfx.drawLine( PLOT_X, PLOT_Y + y, PLOT_X + PLOT_W - 1, PLOT_Y + y, color );
     gfx.maskAdd( PLOT_X, PLOT_Y + y, PLOT_W, 1 );
 
@@ -191,20 +191,20 @@ template <typename Gfx> void drawGraph( Gfx &gfx, int channel, int16_t PLOT_X, i
 
     gfx.maskClear();
 
-   // draw the current data point line
-   drawLabel( gfx, currentValue, dataMin, dataMax, PLOT_X, PLOT_Y, PLOT_W, PLOT_H, MAGENTA, CENTER, NOTEXT );
+    // draw the current data point line
+    drawLabel( gfx, currentValue, dataMin, dataMax, PLOT_X, PLOT_Y, PLOT_W, PLOT_H, MAGENTA, CENTER, NOTEXT );
 
-   // draw more lines on large displays
-   if( PLOT_H > 20 * 3 ) {
+    // draw more lines on large displays
+    if( PLOT_H > 20 * 3 ) {
         // if the set point is in range display it, but without label
         if( setPointT >= dataMin && setPointT <= dataMax )
             drawLabel( gfx, setPointT, dataMin, dataMax, PLOT_X, PLOT_Y, PLOT_W, PLOT_H, BLUE, NOTEXT, NOTEXT );
-         
+
         // top and bottom lines
         drawLabel( gfx, dataMin, dataMin, dataMax, PLOT_X, PLOT_Y, PLOT_W, PLOT_H, BLUE, LEFT, BOTTOM );
-        drawLabel( gfx, dataMax, dataMin, dataMax, PLOT_X, PLOT_Y, PLOT_W, PLOT_H, RED, LEFT, TOP ); 
+        drawLabel( gfx, dataMax, dataMin, dataMax, PLOT_X, PLOT_Y, PLOT_W, PLOT_H, RED, LEFT, TOP );
         // middle line
-        drawLabel( gfx, dataMin + (dataMax-dataMin)/2.0, dataMin, dataMax, PLOT_X, PLOT_Y, PLOT_W, PLOT_H, GREY, LEFT, LINE );
+        drawLabel( gfx, dataMin + ( dataMax - dataMin ) / 2.0, dataMin, dataMax, PLOT_X, PLOT_Y, PLOT_W, PLOT_H, GREY, LEFT, LINE );
     }
 
     drawGraphUnlocked( gfx, rb, PLOT_X, PLOT_Y, PLOT_W, PLOT_H, borderColor );
@@ -366,7 +366,7 @@ template <typename Gfx> void drawHeader( Gfx &gfx ) {
     // was going to allow changing a single indicator light, but I don't think the task
     // switching overhead is worth it, so for now we're just doing one call for all four
     // indcator lights.
-    
+
     const int start = 0;
     const int end = NUM_COOLERS;
 
@@ -404,7 +404,7 @@ template <typename Gfx> void drawHeader( Gfx &gfx ) {
 
     char buf[32];
 
-    snprintf( buf, sizeof( buf ), "%s:%.3fC ", channelName(chan),tempC[chan] );
+    snprintf( buf, sizeof( buf ), "%s:%.3fC ", channelName( chan ), tempC[chan] );
 
     gfx.setTextColor( WHITE );
     gfx.setTextSize( 2 );
@@ -414,7 +414,6 @@ template <typename Gfx> void drawHeader( Gfx &gfx ) {
     gfx.fillRect( 0, 0, textW, textH, BLACK );
     gfx.print( buf );
 }
-
 
 void drawCanvas( int channel ) {
     if( canvasHTML.getBuffer() == nullptr ) {

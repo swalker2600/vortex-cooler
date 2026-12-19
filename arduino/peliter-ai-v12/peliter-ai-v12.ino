@@ -6,6 +6,7 @@ released under GNU v3
 see the bottom of this file for design notes
 */
 
+#include "health.h"
 #include <Arduino.h>
 #include <Wire.h>
 
@@ -31,11 +32,11 @@ see the bottom of this file for design notes
 #include "driver/ledc.h"
 #include <HTTPClient.h>
 #include <PNGenc.h>
-#include <new> // placement new for the PNG encoder
 #include <Preferences.h>
 #include <algorithm>
 #include <cstring>
 #include <esp_heap_caps.h>
+#include <new> // placement new for the PNG encoder
 #include <stdlib.h>
 #include <type_traits>
 // my private libraries
@@ -45,6 +46,7 @@ see the bottom of this file for design notes
 #include <qEncoder.h>              // rotary encoder and button library
 #include <ringBufferGraph-float.h> // ring buffers for storing graph data
 
+bool pidLog = false; // PID log lines to rlog; "PID Log" in the GEM menu, saved in Preferences
 rbufLog rlog;
 
 #define TFT_MOSI 11
@@ -64,14 +66,7 @@ qEncoder encoder;
 
 // move gfx data to psram
 // without this memory will be tight
-#define PSRAM
-
-#ifdef PSRAM
-// adjust the size of the html graph images here
 PsramCanvas16 canvasHTML( 240, 240 );
-#else
-GFXcanvas16 canvasHTML( 240, 240 );
-#endif
 
 // number of data points to store in the ring buffers
 #define DATAPOINTS max( (int)canvasHTML.width(), (int)TFT_WIDTH )
@@ -104,22 +99,23 @@ constexpr uint32_t NET_DEAD_MS = 10000;
 // time to wait after a reconnect before judging the path again
 constexpr uint32_t NET_RECOVER_MS = 15000;
 constexpr uint32_t NET_MAX_WAIT_MS = 5 * 60 * 1000;
-volatile uint32_t netLastOkMs = 0;    // millis() of the last HTTP reply from any board
-uint32_t netConnectedMs = 0;          // millis() when the web server last (re)started
-uint32_t netResetCount = 0;           // reconnects done by the watchdog
-uint32_t netResetsInRow = 0;          // since the last board answered
+volatile uint32_t netLastOkMs = 0; // millis() of the last HTTP reply from any board
+uint32_t netConnectedMs = 0;       // millis() when the web server last (re)started
+uint32_t netResetCount = 0;        // reconnects done by the watchdog
+uint32_t netResetsInRow = 0;       // since the last board answered
 
 // used to serve the html portal
 WebServer server( 80 );
 
 /*
-Just me tring to keep a running list of pins in use.  A esp-32 n16R2 use psram
+Just me tring to keep a running list of pins in use.  A esp-32 N8R2 uses psram
 mode QSPI so we can use pin 38, but on a R8 board the psram uses OPI mode and
 pin 38 is not available
 
 I was really tight on pins and was planing on using 43 if I had to, but
 thankfully I had an R2 board.  Sometimes it better to be lucky than good.
 
+FIXME: old outdated list.  We no longer use 10 x NTC temp sensors
 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 38=>43, 39, 40,
 41, 42, 43, 47, 48
 */
@@ -144,10 +140,11 @@ const int SWITCHER_CH[NUM_COOLERS] = { 0, 1, 2, 3, 4 }; // cooler C1-C5 -> switc
 // ==================================================
 // ST7789 SPI pins
 // ==================================================
-//
-// ST7789 labels:
-//   SDA = SPI MOSI
-//   SCL = SPI clock
+// TFT_MOSI 11
+// TFT_SCK 12
+// pin 38 conflects with psram on esp32-s3 R8 boaard, R2 board is ok
+// TFT_DC 38
+// TFT_RST 39
 //   No MISO
 //   No CS
 // ==================================================
@@ -174,24 +171,26 @@ const int SWITCHER_CH[NUM_COOLERS] = { 0, 1, 2, 3, 4 }; // cooler C1-C5 -> switc
 //   Hot loop:  hot tank -> hot pump -> T3 -> Peltier hot blocks -> T6
 //              -> radiator 1 -> T2 -> radiator 2 -> T7 -> back into the hot tank
 //
-// T0 and T1 sit inside the tower and the tank. The others are inline tees in
-// the hose between two parts, so each one reads the water flowing between
-// them. The short names are what the TFT and OLED show (two characters).
+// T0 sits inside the tower. T1 is in the room air, for the ambient temperature
+// (it was in the hot tank until 2026-12-18, where it always read between T7 and
+// T3). The others are inline tees in the hose between two parts, so each one
+// reads the water flowing between them. The short names are what the TFT and OLED show (two characters).
 
 const int numChannels = 8;
 
 const int CH_TOWER = 0;    // T0 "CT" inside the cold tower, the control/PID input
-const int CH_HOT_TANK = 1; // T1 "HT" inside the hot reservoir/pump tank
+const int CH_AMBIENT = 1;  // T1 "AM" room air (ambient), not in a loop
 const int CH_RAD_MID = 2;  // T2 "RM" between radiator 1 and radiator 2
 const int CH_HOT_IN = 3;   // T3 "HI" hot pump -> Peltier hot blocks
 const int CH_COLD_IN = 4;  // T4 "CI" cold pump -> Peltier cold blocks
 const int CH_COLD_OUT = 5; // T5 "CO" Peltier cold blocks -> top of the tower
 const int CH_HOT_OUT = 6;  // T6 "HO" Peltier hot blocks -> radiator 1
 const int CH_RAD_OUT = 7;  // T7 "RO" radiator 2 -> hot tank
-// Only T0 drives the control. safetyCheck() watches T0, T1, T5, T6 and T7.
+// Only T0 drives the control. safetyCheck() watches T0, T5, T6 and T7. T1 is
+// used to correct the tee sensors for heat leaking in from the room.
 
 // safetyCheck() turns every cooler off when a watched sensor reaches this.
-// It applies to all of them, the hot tank (T1) included.
+// It applies to all of them.
 const float SAFETY_MAX_TEMP_C = 40.0;
 // For this long after boot a missing (NAN) reading is only logged, not shown as
 // a fault popup: the readers haven't answered yet. Coolers still stay off.
@@ -257,8 +256,18 @@ U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2( U8G2_R0, U8X8_PIN_NONE );
 // GEM main handle
 GEM_u8g2 menu( u8g2 );
 
+/*
+cypher table for the names:
+    C -> cold
+    H -> hot
+    R -> radiator
+    I -> INPUT
+    O -> OUPUT
+    M -> middle (radiator middle)
+*/
+
 SelectOptionInt channelOptions[] = {
-    { "All", -1 }, { "CT", 0 }, { "HT", 1 }, { "RM", 2 }, { "HI", 3 }, { "CI", 4 }, { "CO", 5 }, { "HO", 6 }, { "RO", 7 },
+    { "All", -1 }, { "CT", 0 }, { "AM", 1 }, { "RM", 2 }, { "HI", 3 }, { "CI", 4 }, { "CO", 5 }, { "HO", 6 }, { "RO", 7 },
 };
 
 SelectOptionInt engineOptions[] = {
@@ -280,6 +289,15 @@ volatile bool tempsReady = false;
 volatile bool powerSetting[NUM_COOLERS] = {};
 volatile float dutySetting[NUM_COOLERS] = {};
 volatile bool switcherOk = false;
+
+// Temperature inside the switcher's case (its AHT sensor, box_temp_c in its
+// replies), NAN if it has none. The MOSFETs carry the whole Peltier current, so
+// safetyCheck() turns the coolers off at SWITCHER_MAX_TEMP_C (2026-12-18: a
+// wire jammed the switcher's fan and it got hot enough to smell). This is the
+// air in the case, which runs well below the MOSFETs themselves.
+const float SWITCHER_MAX_TEMP_C = 55.0f;
+volatile float switcherTempC = NAN;
+volatile uint32_t switcherTempMs = 0; // millis() of the last reading
 
 /***************************/
 /* menu editable variables */
@@ -406,11 +424,12 @@ const uint32_t TEMP_STALE_MS = 8000;
 // +13 C, with a spare thermistor in the room air: T4 3.3 %, T5 4.9 % (a second
 // run gave 3.4 % and 5.1 %), with no fixed offset. The hot-side tees run close
 // to room temperature, so their error is tiny and they are left at 0.
-// Being 3 C off on ROOM_TEMP_C moves T4/T5 by only about 0.1-0.15 C.
+// Being 3 C off on the room temperature moves T4/T5 by only about 0.1-0.15 C.
+// The room temperature is T1 (ambient) when it has a reading, else ROOM_TEMP_C.
 // Set a channel's k to 0 to see its raw reading.
 const float ROOM_TEMP_C = 22.0;
 const float TEE_LEAK_K[numChannels] = {
-    0.0, 0.0, 0.0, 0.0,     // T0 CT, T1 HT, T2 RM, T3 HI
+    0.0,   0.0,   0.0, 0.0,  // T0 CT, T1 AM, T2 RM, T3 HI
     0.033, 0.049, 0.0, 0.07, // T4 CI, T5 CO, T6 HO, T7 RO
 };
 
@@ -420,7 +439,20 @@ const float TEE_LEAK_K[numChannels] = {
 const uint16_t READER_TIMEOUT_MS = 3500;
 
 // time in millis() of each channel's last good reading, 0 = never
-uint32_t tempUpdatedMs[numChannels] = {};
+volatile uint32_t tempUpdatedMs[numChannels] = {};
+
+// remoteTempTask() heartbeat and the step it's on. On 2026-12-18 the task hung
+// and tempC[] froze at its last values, so the control kept cooling on a tower
+// reading 1.2 C too warm (the stale check lived in the hung task). Now
+// safetyCheck() checks the reading ages itself, and if the task hasn't finished
+// a pass in TEMP_TASK_STUCK_MS the controller logs the step and restarts. The
+// step is kept in RTC memory, which survives the restart, and logged at boot.
+const uint32_t TEMP_TASK_STUCK_MS = 60 * 1000;
+volatile uint32_t remoteTempBeatMs = 0;
+volatile const char *remoteTempStep = "not started";
+RTC_NOINIT_ATTR char stuckNote[96];
+RTC_NOINIT_ATTR uint32_t stuckMagic;
+const uint32_t STUCK_MAGIC = 0x57A11ED5;
 
 // last good reading of each channel, used to keep the graphs continuous
 float lastGoodTempC[numChannels];
@@ -534,8 +566,8 @@ int httpGetRetry( const String &url, uint16_t timeoutMs, String &body, uint32_t 
         }
 
         code = http.GET();
-        if( code == HTTP_CODE_OK )
-            body = http.getString();
+        if( code > 0 )
+            body = http.getString(); // on an HTTP error this is the reply text, for the log
         http.end();
         if( code > 0 )
             netLastOkMs = millis(); // a board answered, the network path works
@@ -577,12 +609,19 @@ bool pollReader( int reader ) {
 
     const int code = httpGetRetry( url, READER_TIMEOUT_MS, body, ms, retried );
     if( code != HTTP_CODE_OK ) {
-        if( logIt )
-            rlog.printf( "reader %s: GET failed after %lums%s: %d %s (my IP %s, gw %s, RSSI %d)\n",
-                         READER_HOSTS[reader], (unsigned long)ms, retried ? " and a retry" : "", code,
-                         httpErrorText( code, ms, READER_TIMEOUT_MS ).c_str(),
-                         WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str(),
-                         WiFi.RSSI() );
+        if( logIt ) {
+            rlog.printf( "reader %s: GET failed after %lums%s: %d %s (my IP %s, gw %s, RSSI %d)\n", READER_HOSTS[reader], (unsigned long)ms,
+                         retried ? " and a retry" : "", code, httpErrorText( code, ms, READER_TIMEOUT_MS ).c_str(), WiFi.localIP().toString().c_str(),
+                         WiFi.gatewayIP().toString().c_str(), WiFi.RSSI() );
+            // an HTTP error means some web server answered: show what it said, so a
+            // different device that took the reader's IP address can be recognised
+            if( code > 0 ) {
+                String reply = body.substring( 0, 80 );
+                reply.replace( '\n', ' ' );
+                reply.replace( '\r', ' ' );
+                rlog.printf( "reader %s: reply was \"%s\"\n", READER_HOSTS[reader], reply.c_str() );
+            }
+        }
         return false;
     }
 
@@ -593,13 +632,13 @@ bool pollReader( int reader ) {
     filter["channels"][0]["status"] = true;
     filter["channels"][0]["age_ms"] = true;
 
-    StaticJsonDocument<1500> doc;  // 2x bigger than expected size
+    StaticJsonDocument<1500> doc; // 2x bigger than expected size
     DeserializationError err = deserializeJson( doc, body, DeserializationOption::Filter( filter ) );
 
     if( err ) {
         if( logIt )
-            rlog.printf( "reader %s: bad JSON after %lums (%u bytes): %s\n", READER_HOSTS[reader],
-                         (unsigned long)( millis() - t0 ), body.length(), err.c_str() );
+            rlog.printf( "reader %s: bad JSON after %lums (%u bytes): %s\n", READER_HOSTS[reader], (unsigned long)( millis() - t0 ), body.length(),
+                         err.c_str() );
         return false;
     }
 
@@ -624,14 +663,21 @@ bool pollReader( int reader ) {
             if( ok ) {
                 const float raw = c["temp_c"].as<float>();
                 const float k = TEE_LEAK_K[i];
-                const float t = ( raw - k * ROOM_TEMP_C ) / ( 1.0f - k );
+                const float room = std::isfinite( tempC[CH_AMBIENT] ) ? tempC[CH_AMBIENT] : ROOM_TEMP_C;
+                const float t = ( raw - k * room ) / ( 1.0f - k );
                 tempC[i] = t;
                 lastGoodTempC[i] = t;
                 tempUpdatedMs[i] = now - age;
             } else {
-                tempC[i] = NAN;
-                snprintf( tempWhy[i], sizeof( tempWhy[i] ), "reader: %s, age %ld ms", status,
-                          age == UINT32_MAX ? -1L : (long)age );
+                snprintf( tempWhy[i], sizeof( tempWhy[i] ), "reader: %s, age %ld ms", status, age == UINT32_MAX ? -1L : (long)age );
+                // An ADC error is the reader restarting its ADC after a missed
+                // conversion, which clears within a scan or two. Ride through it on
+                // the last good reading, the same as a lost packet: remoteTempTask()
+                // still turns it into NAN once that reading is TEMP_STALE_MS old.
+                // An open or shorted thermistor is a real fault and goes NAN at once.
+                const bool transient = strcmp( status, "adc_error" ) == 0 || strcmp( status, "nodata" ) == 0;
+                if( !transient || tempUpdatedMs[i] == 0 || now - tempUpdatedMs[i] > TEMP_STALE_MS )
+                    tempC[i] = NAN;
             }
         }
     }
@@ -646,6 +692,10 @@ bool allTempsSeen() {
             return false;
     return true;
 }
+
+/******************/
+/* FreeRTOS tasks */
+/******************/
 
 // ==================================================
 // Radiator fans (fan-controller-4ch)
@@ -687,8 +737,8 @@ bool pollFans() {
     const int code = httpGetRetry( url, FAN_TIMEOUT_MS, body, ms, retried );
     if( code != HTTP_CODE_OK ) {
         if( logIt )
-            rlog.printf( "fans %s: GET failed after %lums%s: %d %s\n", FAN_HOST, (unsigned long)ms,
-                         retried ? " and a retry" : "", code, httpErrorText( code, ms, FAN_TIMEOUT_MS ).c_str() );
+            rlog.printf( "fans %s: GET failed after %lums%s: %d %s\n", FAN_HOST, (unsigned long)ms, retried ? " and a retry" : "", code,
+                         httpErrorText( code, ms, FAN_TIMEOUT_MS ).c_str() );
         return false;
     }
 
@@ -784,8 +834,7 @@ bool pollPower() {
     if( code != HTTP_CODE_OK ) {
         const String why = httpErrorText( code, ms, POWER_TIMEOUT_MS );
         if( logIt )
-            rlog.printf( "power %s: GET failed after %lums%s: %d %s\n", POWER_HOST, (unsigned long)ms,
-                         retried ? " and a retry" : "", code, why.c_str() );
+            rlog.printf( "power %s: GET failed after %lums%s: %d %s\n", POWER_HOST, (unsigned long)ms, retried ? " and a retry" : "", code, why.c_str() );
         if( code == 404 )
             snprintf( powerError, sizeof( powerError ), "no /api/power (reflash meter)" );
         else
@@ -838,10 +887,6 @@ void setupPowerTask() {
     if( xTaskCreate( powerTask, "powerTask", 6144, nullptr, 1, nullptr ) != pdPASS )
         rlog.println( "Could not create power task" );
 }
-
-/******************/
-/* FreeRTOS tasks */
-/******************/
 
 // ==================================================
 // Remote power switch (pwm-switcher)
@@ -920,8 +965,8 @@ bool sendSwitcher( const float *duty ) {
     const int code = httpGetRetry( url, SWITCHER_TIMEOUT_MS, body, ms, retried );
     if( code != HTTP_CODE_OK ) {
         if( logIt )
-            rlog.printf( "switcher %s: set failed after %lums%s: %d %s\n", SWITCHER_HOST, (unsigned long)ms,
-                         retried ? " and a retry" : "", code, httpErrorText( code, ms, SWITCHER_TIMEOUT_MS ).c_str() );
+            rlog.printf( "switcher %s: set failed after %lums%s: %d %s\n", SWITCHER_HOST, (unsigned long)ms, retried ? " and a retry" : "", code,
+                         httpErrorText( code, ms, SWITCHER_TIMEOUT_MS ).c_str() );
         return false;
     }
 
@@ -929,6 +974,7 @@ bool sendSwitcher( const float *duty ) {
     StaticJsonDocument<128> filter;
     filter["channels"][0]["ch"] = true;
     filter["channels"][0]["duty"] = true;
+    filter["box_temp_c"] = true;
 
     StaticJsonDocument<768> doc;
     DeserializationError err = deserializeJson( doc, body, DeserializationOption::Filter( filter ) );
@@ -940,6 +986,13 @@ bool sendSwitcher( const float *duty ) {
     }
 
     bool changed = false;
+
+    if( doc["box_temp_c"].is<float>() ) {
+        switcherTempC = doc["box_temp_c"].as<float>();
+        switcherTempMs = millis();
+    } else {
+        switcherTempC = NAN;
+    }
 
     for( JsonObject c : doc["channels"].as<JsonArray>() ) {
         const int ch = c["ch"] | -1;
@@ -966,6 +1019,9 @@ bool sendSwitcher( const float *duty ) {
     return true;
 }
 
+float switcherDuty( float duty ); // voltage control, see the supply voltage regulator section
+void notifySwitchTask();
+
 /*
 switchTask sends the cooler duties to the pwm-switcher.
 Relies on external variables:
@@ -985,7 +1041,7 @@ void switchTask( void *parameter ) {
                 if( !controlStarted || isDisabled( i ) )
                     target[i] = 0.0f;
                 else
-                    target[i] = isfinite( curDutyPercent ) ? constrain( curDutyPercent, 0.0f, 100.0f ) : 0.0f;
+                    target[i] = isfinite( curDutyPercent ) ? switcherDuty( constrain( curDutyPercent, 0.0f, 100.0f ) ) : 0.0f;
             }
             xSemaphoreGive( switchMutex );
 
@@ -1074,12 +1130,12 @@ void notifySwitchTask() {
 //      average duty <  VREG_DUTY_LOW, the coolers are working (above
 //      VREG_DUTY_ACTIVE) and the tower isn't warm: down VREG_DOWN_STEP_V
 //      in between: hold
-//  - always between VREG_V_MIN and VREG_V_MAX, and VREG_HEADROOM_V under the
+//  - always between VREG_V_MIN and vregVMax, and VREG_HEADROOM_V under the
 //    regulator's input voltage
 // As the voltage drops, the engine raises the duty to keep the temperature,
 // so the duty settles between VREG_DUTY_LOW and VREG_DUTY_HIGH.
 //
-// It only adjusts while "Auto supply voltage" is ticked on the web page, the
+// It only adjusts while "Auto supply voltage" is ticked on the web page (or "Auto Volt" in the GEM menu), the
 // custom or PID engine is running (not while auto-tuning), the tower reading is
 // good, and the regulator answers with its output on and no protection trip.
 // Otherwise it leaves the voltage alone. It has no safety role: if the bridge
@@ -1090,45 +1146,76 @@ void notifySwitchTask() {
 const char *VREG_HOST = "192.168.8.55";
 
 const uint32_t VREG_POLL_MS = 2000;
-const uint16_t VREG_TIMEOUT_MS = 1500;  // short: the task only waits on itself
-const uint32_t VREG_STALE_MS = 10000;   // older readings are shown as missing
+const uint16_t VREG_TIMEOUT_MS = 1500; // short: the task only waits on itself
+const uint32_t VREG_STALE_MS = 10000;  // older readings are shown as missing
 
-// voltage range for the automatic adjustment. VREG_V_MAX is the voltage you'd
-// run the Peltiers at without the regulator.
+// voltage range for the automatic adjustment and voltage control. The top is
+// vregVMax, "Max supply voltage" on the web page and in /api/config, saved in
+// Preferences; VREG_V_MAX is its default and VREG_V_LIMIT the most it accepts.
 const float VREG_V_MIN = 6.0f;
 const float VREG_V_MAX = 12.0f;
-const float VREG_HEADROOM_V = 1.0f;     // stay this far under the input voltage
+const float VREG_V_LIMIT = 14.0f;
+float vregVMax = VREG_V_MAX;
+const float VREG_HEADROOM_V = 1.0f; // stay this far under the input voltage
 
-const float VREG_DUTY_TAU_S = 60.0f;    // duty averaging
-const float VREG_DUTY_HIGH = 97.0f;     // average duty above this: needs more volts
-const float VREG_DUTY_LOW = 88.0f;      // average duty below this: can do with fewer
-const float VREG_DUTY_ACTIVE = 5.0f;    // below this the coolers are idle, don't lower
-const float VREG_STEADY_ERR_C = 0.2f;   // tower more than this over the set point = warm
-const float VREG_BOOST_ERR_C = 1.0f;    // tower this far over, at 100 %: boost
-const uint32_t VREG_STEP_MS = 10000;    // time between normal steps
-const float VREG_UP_STEP_V = 0.10f;
-const float VREG_DOWN_STEP_V = 0.05f;
+const float VREG_DUTY_TAU_S = 60.0f;  // duty averaging
+const float VREG_DUTY_HIGH = 97.0f;   // average duty above this: needs more volts
+const float VREG_DUTY_LOW = 88.0f;    // average duty below this: can do with fewer
+const float VREG_DUTY_ACTIVE = 5.0f;  // below this the coolers are idle, don't lower
+const float VREG_STEADY_ERR_C = 0.2f; // tower more than this over the set point = warm
+const float VREG_BOOST_ERR_C = 1.0f;  // tower this far over, at 100 %: boost
+const uint32_t VREG_STEP_MS = 60000;  // time between normal steps (each one is a write to the regulator's memory)
+const float VREG_UP_STEP_V = 0.20f;
+const float VREG_DOWN_STEP_V = 0.20f;
 const float VREG_BOOST_V_PER_S = 0.25f;
 
-extern bool tuning;  // set while the PID auto-tune runs
+extern bool tuning; // set while the PID auto-tune runs
 
-bool vregAuto = true;  // "Auto supply voltage" on the web page, saved in Preferences
+bool vregAuto = true; // "Auto supply voltage" on the web page and "Auto Volt" in the GEM menu, saved in Preferences
 
-volatile bool vregSeen = false;            // got at least one good reading
-volatile uint32_t vregUpdatedMs = 0;       // millis() of the last good poll
+// Voltage control: an A/B alternative to PWM. The switcher runs the coolers at
+// 100 % and the engine's duty sets the regulator's voltage instead, for the
+// same power: d % at vregVMax (or the input headroom limit, if lower) becomes
+// vregVMax * sqrt(d / 100) of steady DC. Below VREG_V_MIN the voltage stays
+// at VREG_V_MIN and the switcher makes up the rest with PWM. The switcher duty
+// is worked out from the regulator's actual setting, so while the voltage is
+// still moving the power is never more than the engine asked for.
+// Works with every engine except PWM Test, and not while auto-tuning. If the
+// regulator stops answering, the switcher goes back to plain PWM.
+// "Voltage control" on the web page, "Volt Ctl" in the GEM menu,
+// "vregVctl" in /api/config, saved in Preferences. Off by default.
+bool vregVctl = false;
+
+// The ZK-6522 saves every voltage setting to its own non-volatile memory
+// (checked 2026-12-17: power-cycled with the head unplugged, it came back at
+// the last setting), and that memory only takes so many writes. So voltage
+// control moves the regulator in coarse steps, on a VREG_VCTL_GRID_V grid at
+// or above the voltage the duty needs, and the switcher's PWM trims the rest.
+// Up as soon as the duty needs more than the setting gives (at most every
+// VREG_VCTL_UP_MS); down only after the duty has needed at least one grid
+// step less for VREG_VCTL_DOWN_MS. At a steady duty nothing is written.
+const float VREG_VCTL_GRID_V = 0.5f;
+const uint32_t VREG_VCTL_UP_MS = 10000;
+const uint32_t VREG_VCTL_DOWN_MS = 120000;
+uint32_t vregWrites = 0; // voltage settings sent since boot, on /api/vreg
+// lifetime writes to the regulator, as counted by the vreg-modbus bridge
+volatile long vregFlashWrites = -1;
+
+volatile bool vregSeen = false;      // got at least one good reading
+volatile uint32_t vregUpdatedMs = 0; // millis() of the last good poll
 volatile float vregVset = NAN, vregIset = NAN, vregVout = NAN, vregIout = NAN;
 volatile float vregPower = NAN, vregVin = NAN, vregTemp = NAN;
 volatile bool vregOutput = false, vregCC = false;
 volatile int vregProtect = 0;
 char vregProtectText[24] = "";
-char vregError[48] = "";                   // why the last poll or set failed
-char vregState[48] = "starting";           // what the adjustment is doing, for the web page
-volatile float vregDutyAvg = NAN;          // averaged engine duty, %
-volatile float vregTargetV = NAN;          // voltage the adjustment wants
+char vregError[48] = "";          // why the last poll or set failed
+char vregState[48] = "starting";  // what the adjustment is doing, for the web page
+volatile float vregDutyAvg = NAN; // averaged engine duty, %
+volatile float vregTargetV = NAN; // voltage the adjustment wants
 uint32_t vregFailCount = 0;
-bool vregNoReply = false;                  // the last request got no HTTP reply at all
-uint32_t vregNoReplyCount = 0;             // requests in a row with no HTTP reply
-uint32_t vregNextTryMs = 0;                // millis() of the next poll while backing off
+bool vregNoReply = false;      // the last request got no HTTP reply at all
+uint32_t vregNoReplyCount = 0; // requests in a row with no HTTP reply
+uint32_t vregNextTryMs = 0;    // millis() of the next poll while backing off
 const uint32_t VREG_ABSENT_MIN_MS = 60000;
 const uint32_t VREG_ABSENT_MAX_MS = 5 * 60 * 1000;
 
@@ -1162,6 +1249,7 @@ bool vregParse( const String &body ) {
     vregTemp = doc["temp"] | NAN;
     vregOutput = doc["output"] | false;
     vregCC = doc["cc"] | false;
+    vregFlashWrites = doc["flash_writes"] | -1L;
     vregProtect = doc["protect"] | 0;
     snprintf( vregProtectText, sizeof( vregProtectText ), "%s", (const char *)( doc["protect_text"] | "" ) );
     vregUpdatedMs = millis();
@@ -1183,8 +1271,8 @@ bool vregRequest( const String &path, bool logIt ) {
     if( code != HTTP_CODE_OK && !( code == 502 && body.length() ) ) {
         const String why = httpErrorText( code, ms, VREG_TIMEOUT_MS );
         if( logIt )
-            rlog.printf( "vreg %s: GET %s failed after %lums%s: %d %s\n", VREG_HOST, path.c_str(), (unsigned long)ms,
-                         retried ? " and a retry" : "", code, why.c_str() );
+            rlog.printf( "vreg %s: GET %s failed after %lums%s: %d %s\n", VREG_HOST, path.c_str(), (unsigned long)ms, retried ? " and a retry" : "", code,
+                         why.c_str() );
         snprintf( vregError, sizeof( vregError ), "%s", why.c_str() );
         return false;
     }
@@ -1197,6 +1285,57 @@ bool vregRequest( const String &path, bool logIt ) {
         return false;
     }
     return ok;
+}
+
+// Highest voltage the automatic adjustments may set.
+float vregMaxV() {
+    float vmax = constrain( vregVMax, VREG_V_MIN, VREG_V_LIMIT );
+    if( isfinite( vregVin ) && vregVin > 0 )
+        vmax = min( vmax, vregVin - VREG_HEADROOM_V );
+    return max( vmax, VREG_V_MIN );
+}
+
+// Why voltage control can't run now, or nullptr when it can.
+const char *vctlIdleReason() {
+    if( !vregVctl )
+        return "off";
+    if( VREG_HOST[0] == '\0' )
+        return "no regulator set up";
+    if( !vregFresh() )
+        return "no regulator";
+    if( !vregOutput )
+        return "regulator output off";
+    if( vregProtect != 0 )
+        return "regulator protection tripped";
+    if( !controlStarted )
+        return "control not started";
+    if( curEngine == 3 )
+        return "not with PWM Test";
+    if( tuning )
+        return "auto-tuning";
+    return nullptr;
+}
+
+bool vctlActive() { return vctlIdleReason() == nullptr; }
+
+// Voltage control: the regulator voltage for an engine duty (percent).
+float vctlVoltage( float duty ) {
+    const float v = vregMaxV() * sqrtf( constrain( duty, 0.0f, 100.0f ) / 100.0f );
+    return roundf( constrain( v, VREG_V_MIN, vregMaxV() ) * 100.0f ) / 100.0f;
+}
+
+// The duty to send to the switcher for an engine duty. Plain PWM unless
+// voltage control is running; then whatever PWM is still needed on top of the
+// regulator's present setting for the same power, usually 100 %.
+float switcherDuty( float duty ) {
+    if( duty <= 0.0f || !vctlActive() )
+        return duty;
+    const float vset = vregVset;
+    if( !isfinite( vset ) || vset <= 0.1f )
+        return duty;
+    const float vref = vregMaxV();
+    const float d = duty * ( vref * vref ) / ( vset * vset );
+    return d >= 99.5f ? 100.0f : roundf( constrain( d, 0.0f, 100.0f ) * 100.0f ) / 100.0f;
 }
 
 // Why the adjustment can't run now, or nullptr when it can.
@@ -1225,6 +1364,10 @@ void vregTask( void *param ) {
     uint32_t lastStepMs = millis();
     uint32_t lastPollMs = millis();
     const char *lastReason = "";
+    const char *lastVctlReason = "off";
+    uint32_t vctlLastWriteMs = 0;
+    uint32_t vctlLowSinceMs = 0; // since when the duty has needed less than the setting
+    uint32_t autoLastWriteMs = 0;
 
     for( ;; ) {
         vTaskDelay( pdMS_TO_TICKS( VREG_POLL_MS ) );
@@ -1259,17 +1402,62 @@ void vregTask( void *param ) {
                 if( vregNoReply ) {
                     vregNoReplyCount++;
                     if( vregNoReplyCount >= 3 ) {
-                        const uint32_t backoff = min<uint32_t>( VREG_ABSENT_MIN_MS << min<uint32_t>( vregNoReplyCount - 3, 3 ),
-                                                                VREG_ABSENT_MAX_MS );
+                        const uint32_t backoff = min<uint32_t>( VREG_ABSENT_MIN_MS << min<uint32_t>( vregNoReplyCount - 3, 3 ), VREG_ABSENT_MAX_MS );
                         if( vregNoReplyCount == 3 )
-                            rlog.printf( "vreg %s: no reply, trying again every %lus or more\n", VREG_HOST,
-                                         (unsigned long)( backoff / 1000 ) );
+                            rlog.printf( "vreg %s: no reply, trying again every %lus or more\n", VREG_HOST, (unsigned long)( backoff / 1000 ) );
                         vregNextTryMs = now + backoff;
                     }
                 } else {
                     vregNoReplyCount = 0; // the bridge answered, only the regulator didn't
                 }
             }
+        }
+
+        // voltage control replaces the duty-based adjustment while it runs
+        const char *vctlWhy = vctlIdleReason();
+        if( vregVctl && vctlWhy != lastVctlReason ) {
+            rlog.printf( "vreg: voltage control %s%s\n", vctlWhy ? "waiting: " : "running", vctlWhy ? vctlWhy : "" );
+            lastVctlReason = vctlWhy;
+            notifySwitchTask(); // switch between plain PWM and 100 %
+        } else if( !vregVctl && lastVctlReason == nullptr ) {
+            rlog.println( "vreg: voltage control off" );
+            lastVctlReason = "off";
+            notifySwitchTask();
+        }
+        if( !vctlWhy ) {
+            const float need = vctlVoltage( duty ); // exact voltage for this duty at 100 %
+            const float vset = vregVset;
+            // next grid point at or above what's needed, never over the limit
+            float target = min( ceilf( need / VREG_VCTL_GRID_V - 0.001f ) * VREG_VCTL_GRID_V, vregMaxV() );
+            target = roundf( max( target, VREG_V_MIN ) * 100.0f ) / 100.0f;
+            vregTargetV = target;
+
+            bool write = false;
+            if( duty <= 0.0f || fabsf( target - vset ) < 0.01f ) {
+                vctlLowSinceMs = 0;
+            } else if( target > vset ) {
+                vctlLowSinceMs = 0;
+                write = vctlLastWriteMs == 0 || now - vctlLastWriteMs >= VREG_VCTL_UP_MS;
+            } else {
+                if( vctlLowSinceMs == 0 )
+                    vctlLowSinceMs = now;
+                write = now - vctlLowSinceMs >= VREG_VCTL_DOWN_MS;
+            }
+            if( write ) {
+                char path[32];
+                snprintf( path, sizeof( path ), "/api/set?v=%.2f", target );
+                if( vregRequest( path, false ) ) {
+                    vregWrites++;
+                    rlog.printf( "vreg: voltage control %.2f V (duty %.1f%% needs %.2f V)\n", target, duty, need );
+                    notifySwitchTask(); // the switcher duty follows the new setting
+                }
+                vctlLastWriteMs = now;
+                vctlLowSinceMs = 0;
+            }
+            snprintf( vregState, sizeof( vregState ), "voltage control %.2f V", (float)vregVset );
+            lastReason = "voltage control";
+            lastStepMs = now;
+            continue;
         }
 
         const float tower = tempC[CH_TOWER];
@@ -1290,10 +1478,7 @@ void vregTask( void *param ) {
             lastReason = "";
         }
 
-        float vmax = VREG_V_MAX;
-        if( isfinite( vregVin ) && vregVin > 0 )
-            vmax = min( vmax, vregVin - VREG_HEADROOM_V );
-        vmax = max( vmax, VREG_V_MIN );
+        const float vmax = vregMaxV();
 
         if( strncmp( vregState, "idle", 4 ) == 0 || strcmp( vregState, "starting" ) == 0 )
             snprintf( vregState, sizeof( vregState ), "holding" );
@@ -1332,12 +1517,14 @@ void vregTask( void *param ) {
                 snprintf( vregState, sizeof( vregState ), "%s", step );
         }
 
-        if( fabsf( target - vregVset ) >= 0.01f ) {
+        // a boost moves the target every poll; send it at most every VREG_STEP_MS
+        const bool boostWait = step && step[0] == 'b' && now - autoLastWriteMs < VREG_STEP_MS;
+        if( fabsf( target - vregVset ) >= 0.01f && !boostWait ) {
             char path[32];
             snprintf( path, sizeof( path ), "/api/set?v=%.2f", target );
-            if( vregRequest( path, true ) )
-                rlog.printf( "vreg: %s to %.2f V (duty avg %.1f%%, tower %+.2f C from set point)\n", vregState, target,
-                             (float)vregDutyAvg, err );
+            autoLastWriteMs = now;
+            if( vregRequest( path, true ) && ++vregWrites )
+                rlog.printf( "vreg: %s to %.2f V (duty avg %.1f%%, tower %+.2f C from set point)\n", vregState, target, (float)vregDutyAvg, err );
         }
     }
 }
@@ -1398,9 +1585,11 @@ void remoteTempTask( void *param ) {
 
     for( ;; ) {
         const unsigned long start = millis();
+        remoteTempBeatMs = start;
 
         if( WiFi.status() == WL_CONNECTED ) {
             for( int r = 0; r < numReaders; r++ ) {
+                remoteTempStep = "polling a reader";
                 if( pollReader( r ) ) {
                     if( readerFailCount[r] >= 3 )
                         rlog.printf( "reader %s is back\n", READER_HOSTS[r] );
@@ -1412,6 +1601,7 @@ void remoteTempTask( void *param ) {
         }
 
         // anything we haven't heard about recently is invalid
+        remoteTempStep = "stale check";
         const uint32_t now = millis();
         static bool wasNan[numChannels];
         for( int i = 0; i < numChannels; i++ ) {
@@ -1435,6 +1625,7 @@ void remoteTempTask( void *param ) {
             wasNan[i] = isNan;
         }
 
+        remoteTempStep = "slopes";
         for( int i = 0; i < numChannels; i++ )
             slopeAdd( i, tempUpdatedMs[i], tempC[i] );
 
@@ -1443,6 +1634,7 @@ void remoteTempTask( void *param ) {
         if( !tempsReady && allTempsSeen() )
             tempsReady = true;
 
+        remoteTempStep = "graph buffers";
         if( tempsReady ) {
             for( int i = 0; i < numChannels; i++ ) {
                 if( tempUpdatedMs[i] != 0 )
@@ -1453,8 +1645,11 @@ void remoteTempTask( void *param ) {
         // keep a steady 1 second update
         const unsigned long usedMs = millis() - start;
         if( usedMs >= 1000 )
-            rlog.printf( "remoteTempTask: took %lums to poll the readers\n", usedMs );
+            rlog.printf( "remoteTempTask: took %lums to poll the readers (RSSI %d, internal RAM free %u, min %u, largest %u)\n", usedMs, WiFi.RSSI(),
+                         (unsigned)heap_caps_get_free_size( MALLOC_CAP_INTERNAL ), (unsigned)heap_caps_get_minimum_free_size( MALLOC_CAP_INTERNAL ),
+                         (unsigned)heap_caps_get_largest_free_block( MALLOC_CAP_INTERNAL ) );
 
+        remoteTempStep = "waiting";
         vTaskDelay( pdMS_TO_TICKS( constrain( 1000 - (long)usedMs, 1L, 1000L ) ) );
     }
 }
@@ -1629,10 +1824,8 @@ void drawAdcDisplay() {
     int x, y, chan;
     char buf[64];
     float temp;
-    static unsigned long lastSlopeCalc, lastLog;
+    static unsigned long lastLog;
     unsigned long now = millis();
-    static float oldTemp, slope;
-    int scale = 0;
 
     const bool logNow = now - lastLog > 10000;
 
@@ -1645,14 +1838,13 @@ void drawAdcDisplay() {
 
         temp = tempC[chan];
 
-        struct rbufGraph *graph = rbg[chan];
-        scale = min( rbufMaxScale( graph ), 5 );
-        struct rbuf *rb = graph->rb[scale];
+        // C per minute over the last minute, the same as the web page shows
+        const float chanSlope = slopePerMin( chan );
 
-        float chanSlope = rbufCalcSlope( rb ) / 60.0; // convert to C/Minute
-
-        if( isfinite( temp ) )
+        if( isfinite( temp ) && isfinite( chanSlope ) )
             snprintf( buf, 64, "%-2s %6.3fC %6.3fC ", channelName( chan ), temp, chanSlope );
+        else if( isfinite( temp ) )
+            snprintf( buf, 64, "%-2s %6.3fC  --     ", channelName( chan ), temp );
         else
             snprintf( buf, 64, "%-2s  ---.---C          ", channelName( chan ) );
 
@@ -1669,22 +1861,10 @@ void drawAdcDisplay() {
             Serial.printf( "%s Slope: %9.6fC/M\n", buf, chanSlope );
     }
 
-    temp = tempC[CH_TOWER];
-
-    if( now - lastSlopeCalc > 1000 && isfinite( temp ) ) {
-        slope = ( temp - oldTemp ) / (float)( ( now - lastSlopeCalc ) / 1000.0 );
-
-        if( now - lastSlopeCalc > 60000 * 10 ) {
-            lastSlopeCalc = now;
-            oldTemp = temp;
-        }
-    }
-
     if( logNow ) {
         Serial.println();
-        Serial.printf( "using scale: %d - %lu\n", scale, millis() );
         Serial.printf( "Peltier cold out - hot out (T5 - T6): %7.3f\n", tempC[CH_COLD_OUT] - tempC[CH_HOT_OUT] );
-        Serial.printf( "\nTower 60 Second Slope: %0.6f C/M  duty: %6.3f%%\n", slope * 60.0, curDutyPercent );
+        Serial.printf( "\nTower 60 Second Slope: %0.6f C/M  duty: %6.3f%%\n", slopePerMin( CH_TOWER ), curDutyPercent );
         Serial.println( "=====\n" );
 
         lastLog = now;
@@ -1858,6 +2038,12 @@ static void loadSettings() {
     curScale = readInt( "curScale", curScale );
     enableGraph = readBool( "enableGraph", enableGraph );
     vregAuto = readBool( "vregAuto", vregAuto );
+    vregVctl = readBool( "vregVctl", vregVctl );
+    vregVMax = readFloat( "vregVMax", vregVMax );
+    if( !isfinite( vregVMax ) )
+        vregVMax = VREG_V_MAX;
+    vregVMax = constrain( vregVMax, VREG_V_MIN, VREG_V_LIMIT );
+    pidLog = readBool( "pidLog", pidLog );
 
     if( curChannel < -1 || curChannel >= numChannels )
         curChannel = -1;
@@ -1889,7 +2075,6 @@ void saveSettings() {
 
     rlog.println( "saveSettings()" );
 
-
     writeFloat( "setPointT", setPointT );
     writeFloat( "setPointM", setPointM );
     writeFloat( "waterMark", waterMark );
@@ -1906,6 +2091,9 @@ void saveSettings() {
     writeInt( "curScale", curScale );
     writeBool( "enableGraph", enableGraph );
     writeBool( "vregAuto", vregAuto );
+    writeBool( "vregVctl", vregVctl );
+    writeFloat( "vregVMax", vregVMax );
+    writeBool( "pidLog", pidLog );
 
     for( int i = 0; i < NUM_COOLERS; i++ ) {
         char key[12];
@@ -1941,6 +2129,29 @@ void showLogs() {
     popUpTail( s, false );
 }
 
+// Supply regulator (vreg-modbus) status, for the GEM menu's "Show Vreg"
+void showVreg() {
+    char buf[320];
+
+    if( VREG_HOST[0] == '\0' ) {
+        popUp( "Supply regulator\nnot set up\n(VREG_HOST is empty)", false );
+        return;
+    }
+
+    const bool ok = vregFresh();
+    int n = snprintf( buf, sizeof( buf ), "Supply regulator\n%s\nAuto: %s  VCtl: %s\n%s\n", VREG_HOST, vregAuto ? "on" : "off", vregVctl ? "on" : "off",
+                      vregState );
+
+    if( ok )
+        snprintf( buf + n, sizeof( buf ) - n, "Output: %s %s\nSet: %.2fV\nOut: %.2fV %.2fA\nPower: %.1fW\nIn: %.2fV\nTemp: %.1f\nProtect: %s\nAvg duty: %.1f%%",
+                  vregOutput ? "on" : "off", vregCC ? "CC" : "CV", (float)vregVset, (float)vregVout, (float)vregIout, (float)vregPower, (float)vregVin,
+                  (float)vregTemp, vregProtectText, (float)vregDutyAvg );
+    else
+        snprintf( buf + n, sizeof( buf ) - n, "Not answering\n%s", vregError );
+
+    popUp( buf, false );
+}
+
 const char *tStr( unsigned long ms ) {
     static char buf[24];
 
@@ -1955,7 +2166,7 @@ const char *tStr( unsigned long ms ) {
 }
 
 void clearGraphs() {
-    for( int i=0; i < numChannels; i++ )
+    for( int i = 0; i < numChannels; i++ )
         rbufClearAll( rbg[i] );
 }
 void saveGraphs() {
@@ -2031,6 +2242,17 @@ GEMItem menuItemChannelSelect( "Channel:", curChannel, channelSelect, saveSettin
 // on some engines this is read-only (pid,bang,custom), on some it is writeable (static)
 // loop() watches this and forces a GEM drawMenu() if it changes
 GEMItem menuItemCurDutyPercent( "Duty (%)", curDutyPercent, saveSettings );
+// regulator output voltage, read-only, shown under Duty. 0 while the regulator
+// isn't answering. loop() copies vregVout into it and redraws when it changes.
+float menuVolts = 0;
+GEMItem menuItemVolts( "Volts", menuVolts, GEM_READONLY );
+// Max supply voltage (vregVMax), editable; kept in its range, then saved.
+void menuVMaxChanged() {
+    vregVMax = isfinite( vregVMax ) ? constrain( vregVMax, VREG_V_MIN, VREG_V_LIMIT ) : VREG_V_MAX;
+    vregVMax = roundf( vregVMax * 10.0f ) / 10.0f;
+    saveSettings();
+}
+GEMItem menuItemVMax( "Max Volts", vregVMax, menuVMaxChanged );
 GEMItem menuItemKP( "kP", kP, saveSettings );
 GEMItem menuItemKI( "kI", kI, saveSettings );
 GEMItem menuItemKD( "kD", kD, saveSettings );
@@ -2044,6 +2266,10 @@ GEMItem *menuItemDisableChan[NUM_COOLERS];
 
 GEMItem menuItemShowMem( "Show Mem", showMem );
 GEMItem menuItemShowLogs( "Show Log", showLogs );
+GEMItem menuItemVregAuto( "Auto Volt:", vregAuto, saveSettings ); // supply regulator auto voltage
+GEMItem menuItemVregVctl( "Volt Ctl:", vregVctl, saveSettings );  // voltage control instead of PWM
+GEMItem menuItemPidLog( "PID Log:", pidLog, saveSettings );       // PID logging on/off
+GEMItem menuItemShowVreg( "Show Vreg", showVreg );
 GEMItem menuItemClearGraphs( "Clear Graph", clearGraphs );
 GEMItem menuItemSaveGraphs( "Save Graph", saveGraphs );
 GEMItem menuItemLoadGraphs( "Load Graph", loadGraphs );
@@ -2140,7 +2366,7 @@ static void createGraphImage( int channel ) {
     }
 
     rc = pngEnc().encodeBegin( width, height, PNG_PIXEL_TRUECOLOR, 24, nullptr,
-                                 6 ); // Compression level: 0–9
+                               6 ); // Compression level: 0–9
 
     if( rc == PNG_SUCCESS ) {
         for( int y = 0; y < height && rc == PNG_SUCCESS; ++y ) {
@@ -2260,6 +2486,7 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
     #loops .tag rect { fill: #10151c; stroke-width: 2; }
     #loops .tag.cold rect { stroke: #3d8bfd; }
     #loops .tag.hot rect  { stroke: #e5484d; }
+    #loops .tag.room rect { stroke: #a9b7c6; }
     #loops .tag text { fill: #edf2f7; font-size: 15px; text-anchor: middle; dominant-baseline: middle; }
     #loops .tag .id { fill: #a9b7c6; font-size: 12px; }
     #loops .tag.stale text { fill: #f0a020; }
@@ -2338,6 +2565,9 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       <rect class="part" x="890" y="320" width="100" height="150" rx="10"/>
       <text class="partLabel" x="940" y="345">Hot tank</text>
 
+      <!-- room air (T1) -->
+      <text class="partLabel" x="740" y="30" style="font-size:13px">Room</text>
+
       <!-- pumps -->
       <g><circle class="part" cx="210" cy="530" r="22"/><text class="partLabel" x="210" y="535">P</text>
          <text class="partLabel" x="210" y="590">Cold pump</text></g>
@@ -2370,6 +2600,18 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
     <label>Displayed channel
       <select id="curChannel"></select>
     </label>
+    <label>Engine
+      <select id="curEngine">
+        <option value="0">Custom</option>
+        <option value="1">BangBang</option>
+        <option value="2">PID</option>
+        <option value="3">PWM Test</option>
+        <option value="4">Static</option>
+      </select>
+    </label>
+    <label title="The fixed duty the Static engine runs at. Ignored by the other engines.">Static duty (%)
+      <input id="staticDuty" type="number" step="any" min="0" max="100">
+    </label>
     <label>Tower Set Point
       <input id="setPointT" type="number" step="any">
     </label>
@@ -2385,6 +2627,10 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
     </label>
     <label><input id="enableGraph" type="checkbox"> Enable graph</label>
     <label title="Lower the Peltier supply voltage at steady state so the duty sits near 100 %, raise it when more cooling is needed (needs the vreg-modbus regulator)"><input id="vregAuto" type="checkbox"> Auto supply voltage</label>
+    <label title="Run the switcher at 100 % and set the power with the regulator voltage instead of PWM (needs the vreg-modbus regulator). For A/B comparisons with PWM."><input id="vregVctl" type="checkbox"> Voltage control</label>
+    <label title="Highest voltage auto supply voltage and voltage control may set (6 to 14 V)">Max supply voltage (V)
+      <input id="vregVMax" type="number" step="0.1" min="6" max="14">
+    </label>
   </section>
 
   <h3>Power Status</h3>
@@ -2411,7 +2657,7 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
           <div id="hotGraphs"></div>
         </div>
       </div>
-      <h2>Tower and tank</h2>
+      <h2>Tower and room</h2>
       <div class="group">
         <div id="towerGraph"></div>
         <div id="tankGraph"></div>
@@ -2428,7 +2674,7 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
 <script>
   const names = [
     'T0 Cold tower',
-    'T1 Hot tank',
+    'T1 Ambient (room)',
     'T2 Between radiators',
     'T3 Hot in (pump \u2192 Peltier)',
     'T4 Cold in (pump \u2192 Peltier)',
@@ -2500,7 +2746,7 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       'Peltier supply (power meter). Duty per cooler: ' + d.map(x => x.toFixed(1) + ' %').join(', ');
   }
 
-  // cold tower (T0) and hot tank (T1) show their rate of change over the last minute
+  // cold tower (T0) and room (T1) show their rate of change over the last minute
   const SLOPE_CHANNELS = [0, 1];
   let lastSlopes = [];
   function fmtSlope(v) {
@@ -2536,10 +2782,10 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
   }
 
   // where each sensor is drawn: tee = dot on the pipe (or inside a part for
-  // T0/T1), tag = centre of the reading box
+  // T0, and T1 in the room air), tag = centre of the reading box
   const sensors = [
     {ch: 0, loop: 'cold', tee: [100, 290], tag: [100, 230], inside: true},
-    {ch: 1, loop: 'hot',  tee: [940, 400], tag: [940, 410], inside: true},
+    {ch: 1, loop: 'room', tee: [740, 62],  tag: [740, 62],  inside: true},
     {ch: 2, loop: 'hot',  tee: [740, 490], tag: [740, 525]},
     {ch: 3, loop: 'hot',  tee: [600, 560], tag: [600, 525]},
     {ch: 4, loop: 'cold', tee: [330, 530], tag: [330, 495]},
@@ -2596,9 +2842,10 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       `<span>Peltier hot rise (T6\u2212T3): <b>${fmtDelta(t[6], t[3])}</b></span>` +
       `<span>Peltier cold drop (T4\u2212T5): <b>${fmtDelta(t[4], t[5])}</b></span>` +
       `<span>Radiators remove (T6\u2212T7): <b>${fmtDelta(t[6], t[7])}</b></span>` +
-      `<span>Hot tank \u2212 cold tower (T1\u2212T0): <b>${fmtDelta(t[1], t[0])}</b></span>` +
+      `<span>Room \u2212 cold tower (T1\u2212T0): <b>${fmtDelta(t[1], t[0])}</b></span>` +
+      `<span>Radiator out \u2212 room (T7\u2212T1): <b>${fmtDelta(t[7], t[1])}</b></span>` +
       `<span>Cold tower slope: <b>${fmtSlope(lastSlopes[0])}</b></span>` +
-      `<span>Hot tank slope: <b>${fmtSlope(lastSlopes[1])}</b></span>`;
+      `<span>Room slope: <b>${fmtSlope(lastSlopes[1])}</b></span>`;
   }
 
   async function updateFans() {
@@ -2666,8 +2913,9 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       span('In', n(v.vin, 2, 'V')) +
       span('Temp', n(v.temp, 1, '\u00b0')) +
       (v.protect ? span('Protection', v.protect_text, true) : '') +
-      span('Auto voltage', v.auto ? v.state : 'off') +
-      span('Avg duty', n(v.duty_avg, 1, '%'));
+      span(v.vctl ? 'Voltage control' : 'Auto voltage', v.vctl || v.auto ? v.state : 'off') +
+      span('Avg duty', n(v.duty_avg, 1, '%')) +
+      (typeof v.flash_writes === 'number' ? span('Regulator writes', v.flash_writes.toLocaleString(), v.flash_writes > 50000) : '');
   }
   updateVreg();
   setInterval(updateVreg, 2000);
@@ -2758,6 +3006,8 @@ function updateGraphView() {
   function readSettingsFromForm() {
     return {
       curChannel: Number(channelSelect.value),
+      curEngine: Number($('curEngine').value),
+      staticDuty: Number($('staticDuty').value),
       setPointT: Number($('setPointT').value),
       setPointM: Number($('setPointM').value),
       waterMark: Number($('waterMark').value),
@@ -2765,12 +3015,16 @@ function updateGraphView() {
       curScale: Number($('curScale').value),
       enableGraph: $('enableGraph').checked,
       vregAuto: $('vregAuto').checked,
+      vregVctl: $('vregVctl').checked,
+      vregVMax: Number($('vregVMax').value),
       disableChan: Array.from({length: numCoolers}, (_, i) => $('disable' + i).checked)
     };
   }
 
   function putSettingsInForm(s) {
     $('curChannel').value = String(s.curChannel ?? -1);
+    $('curEngine').value = String(s.curEngine ?? 0);
+    $('staticDuty').value = typeof s.curDutyPercent === 'number' ? s.curDutyPercent.toFixed(2) : '';
     $('setPointT').value = s.setPointT ?? -2.5;
     $('setPointM').value = s.setPointM ?? -5.0;
     $('waterMark').value = s.waterMark ?? 0.2;
@@ -2778,6 +3032,8 @@ function updateGraphView() {
     $('curScale').value = s.curScale ?? 5;
     $('enableGraph').checked = s.enableGraph ?? true;
     $('vregAuto').checked = s.vregAuto ?? true;
+    $('vregVctl').checked = s.vregVctl ?? false;
+    $('vregVMax').value = s.vregVMax ?? 12;
 
     if (Array.isArray(s.powerSetting)) buildCoolerControls(s.powerSetting.length);
     renderPowerSettings(s.powerSetting, s.dutySetting, s.switcherOk);
@@ -2938,10 +3194,7 @@ setInterval(refreshVisibleGraphs, 8000);
 </html>
 )rawliteral";
 
-static void handlePortal() {
-    rlog.println( "handlePortal" );
-    server.send( 200, "text/html", portalHtml );
-}
+static void handlePortal() { server.send( 200, "text/html", portalHtml ); }
 
 static uint32_t lastRetryMs = 0;
 static uint32_t retryDelayMs = 5000;
@@ -3004,15 +3257,13 @@ void checkNetworkPath( uint32_t now ) {
     const uint32_t lastOk = netLastOkMs;
     const bool answeredSince = lastOk != 0 && (int32_t)( lastOk - netConnectedMs ) > 0;
     if( answeredSince && netResetsInRow ) {
-        rlog.printf( "Wi-Fi: boards answering again after %lu reset%s\n", (unsigned long)netResetsInRow,
-                     netResetsInRow == 1 ? "" : "s" );
+        rlog.printf( "Wi-Fi: boards answering again after %lu reset%s\n", (unsigned long)netResetsInRow, netResetsInRow == 1 ? "" : "s" );
         netResetsInRow = 0;
     }
 
     // After a reset, wait longer each time (15, 30, 60 s .. 5 min), so a
     // network with every board switched off isn't reset every few seconds
-    const uint32_t wait = netResetsInRow == 0 ? NET_DEAD_MS
-                                              : min<uint32_t>( NET_RECOVER_MS << min<uint32_t>( netResetsInRow - 1, 5 ), NET_MAX_WAIT_MS );
+    const uint32_t wait = netResetsInRow == 0 ? NET_DEAD_MS : min<uint32_t>( NET_RECOVER_MS << min<uint32_t>( netResetsInRow - 1, 5 ), NET_MAX_WAIT_MS );
     // judge from the later of the last reply and the last (re)connect
     // Another task can stamp netLastOkMs after the caller read millis(), so
     // `since` can be a little later than `now`. Count that as 0 elapsed, not
@@ -3028,8 +3279,7 @@ void checkNetworkPath( uint32_t now ) {
     rlog.printf( "Wi-Fi: no board answered for %lus (RSSI %d, ch %d, BSSID %s, internal RAM free %u, min %u), %s "
                  "(reset %lu)\n",
                  (unsigned long)( elapsed / 1000 ), WiFi.RSSI(), WiFi.channel(), WiFi.BSSIDstr().c_str(),
-                 (unsigned)heap_caps_get_free_size( MALLOC_CAP_INTERNAL ),
-                 (unsigned)heap_caps_get_minimum_free_size( MALLOC_CAP_INTERNAL ),
+                 (unsigned)heap_caps_get_free_size( MALLOC_CAP_INTERNAL ), (unsigned)heap_caps_get_minimum_free_size( MALLOC_CAP_INTERNAL ),
                  radioOff ? "restarting the radio" : "reconnecting", (unsigned long)netResetCount );
 
     if( httpServerStarted ) {
@@ -3115,7 +3365,7 @@ static void handleValues() {
 
         float temperature = tempC[channel];
         if( isfinite( temperature ) ) {
-            json += String( temperature, 1 );
+            json += String( temperature, 3 );
         } else {
             json += "null";
         }
@@ -3140,9 +3390,7 @@ static void handlePower() {
     const bool ok = updated != 0 && millis() - updated < POWER_STALE_MS;
     const float v = powerVolts, a = powerAmps, w = powerWatts;
 
-    auto num = []( bool ok, float x, int digits ) {
-        return ( ok && isfinite( x ) ) ? String( x, digits ) : String( "null" );
-    };
+    auto num = []( bool ok, float x, int digits ) { return ( ok && isfinite( x ) ) ? String( x, digits ) : String( "null" ); };
 
     String json;
     json.reserve( 120 );
@@ -3168,9 +3416,7 @@ static void handlePower() {
 static void handleVreg() {
     const bool ok = vregFresh();
 
-    auto num = []( bool ok, float x, int digits ) {
-        return ( ok && isfinite( x ) ) ? String( x, digits ) : String( "null" );
-    };
+    auto num = []( bool ok, float x, int digits ) { return ( ok && isfinite( x ) ) ? String( x, digits ) : String( "null" ); };
 
     String json;
     json.reserve( 360 );
@@ -3180,6 +3426,12 @@ static void handleVreg() {
     json += ok ? "true" : "false";
     json += ",\"auto\":";
     json += vregAuto ? "true" : "false";
+    json += ",\"vctl\":";
+    json += vregVctl ? "true" : "false";
+    json += ",\"writes\":";
+    json += vregWrites;
+    json += ",\"flash_writes\":";
+    json += vregFlashWrites >= 0 ? String( vregFlashWrites ) : String( "null" );
     json += ",\"state\":\"";
     json += vregState;
     json += "\",\"vset\":" + num( ok, vregVset, 2 );
@@ -3200,7 +3452,7 @@ static void handleVreg() {
     json += "\",\"target_v\":" + num( true, vregTargetV, 2 );
     json += ",\"duty_avg\":" + num( true, vregDutyAvg, 1 );
     json += ",\"v_min\":" + String( VREG_V_MIN, 2 );
-    json += ",\"v_max\":" + String( VREG_V_MAX, 2 );
+    json += ",\"v_max\":" + String( vregVMax, 2 );
     json += ",\"error\":\"";
     json += vregError;
     json += "\"}";
@@ -3220,7 +3472,20 @@ static void handleHosts() {
     json += POWER_HOST;
     json += "\",\"vreg\":\"";
     json += VREG_HOST;
-    json += "\"}";
+    // health, for chasing slow polls
+    json += "\",\"uptime_s\":";
+    json += millis() / 1000;
+    json += ",\"rssi\":";
+    json += WiFi.RSSI();
+    json += ",\"ram_free\":";
+    json += (unsigned)heap_caps_get_free_size( MALLOC_CAP_INTERNAL );
+    json += ",\"ram_min\":";
+    json += (unsigned)heap_caps_get_minimum_free_size( MALLOC_CAP_INTERNAL );
+    json += ",\"ram_largest\":";
+    json += (unsigned)heap_caps_get_largest_free_block( MALLOC_CAP_INTERNAL );
+    json += ",\"health\":";
+    json += healthJson();
+    json += "}";
     server.send( 200, "application/json", json );
 }
 
@@ -3266,6 +3531,9 @@ static void handleGetConfig() {
     doc["curScale"] = curScale;
     doc["enableGraph"] = enableGraph;
     doc["vregAuto"] = vregAuto;
+    doc["vregVctl"] = vregVctl;
+    doc["vregVMax"] = vregVMax;
+    doc["curEngine"] = curEngine;
 
     doc["switcherOk"] = switcherOk;
     doc["curDutyPercent"] = curDutyPercent;
@@ -3310,6 +3578,26 @@ static void handlePostConfig() {
     curScale = doc["curScale"] | curScale;
     enableGraph = doc["enableGraph"] | enableGraph;
     vregAuto = doc["vregAuto"] | vregAuto;
+    vregVctl = doc["vregVctl"] | vregVctl;
+    const float vmaxReq = doc["vregVMax"] | vregVMax;
+    if( isfinite( vmaxReq ) )
+        vregVMax = constrain( vmaxReq, VREG_V_MIN, VREG_V_LIMIT );
+
+    // engine, and the Static engine's duty (only used while it runs)
+    const int numEngines = sizeof( engineOptions ) / sizeof( engineOptions[0] );
+    const int requestedEngine = doc["curEngine"] | curEngine;
+    if( requestedEngine >= 0 && requestedEngine < numEngines && requestedEngine != curEngine ) {
+        rlog.printf( "web: engine %s -> %s\n", engineOptions[curEngine].name, engineOptions[requestedEngine].name );
+        curEngine = requestedEngine; // handleControl() resets the engine on its next run
+    }
+    if( curEngine == 4 && doc.containsKey( "staticDuty" ) ) {
+        const float d = doc["staticDuty"] | curDutyPercent;
+        if( isfinite( d ) && xSemaphoreTake( switchMutex, pdMS_TO_TICKS( 500 ) ) == pdTRUE ) {
+            curDutyPercent = constrain( d, 0.0f, 100.0f );
+            xSemaphoreGive( switchMutex );
+            notifySwitchTask();
+        }
+    }
 
     int requestedChannel = doc["curChannel"] | curChannel;
     curChannel = ( requestedChannel >= -1 && requestedChannel < numChannels ) ? requestedChannel : -1;
@@ -4069,55 +4357,6 @@ const int dHolding = 0;
 
 #define DIRSTR( curDir ) ( ( curDir >= 1 ) ? "RISING" : ( curDir <= -1 ) ? "FALLING" : "HOLDING" )
 
-// Returns direction/magnitude relative to the average of the ring buffer.
-// Positive = current reading is above average (rising)
-// Negative = current reading is below average (falling)
-// Near zero = current reading is near the average
-
-const int dTLen = 30;
-float dTrackerData[dTLen] = {};
-
-double dTracker( float val ) {
-    static int index = 0;
-    static int count = 0;
-
-    dTrackerData[index] = val;
-    index = ( index + 1 ) % dTLen;
-
-    if( count < dTLen ) {
-        count++;
-    }
-
-    // One value cannot be compared to itself meaningfully.
-    if( count < 2 ) {
-        return 0.0;
-    }
-
-    double sum = 0.0;
-
-    // Before full, valid values begin at zero. Once full, index is oldest.
-
-    const int oldest = ( count == dTLen ) ? index : 0;
-
-    /*
-    // we minus 1 because we don't want the current value to effect the averge
-    for( int i = 0; i < count -1; i++ ) {
-        sum += dTrackerData[( oldest + i ) % dTLen];
-    }
-
-    const double average = sum / (count-1);
-    */
-
-    double average = dTrackerData[oldest % dTLen];
-    double result = (double)val - average;
-
-    // if (fabs(result) <= 0.01) {
-    //     result = 0.0;
-    // }
-
-    return result;
-}
-
 // typedef float ( *logicEngine )( float curTemp, float oldTemp, float error, double deltaT );
 
 /*
@@ -4138,23 +4377,34 @@ void runEngine( logicEngine engine, char *engineName ) {
     // No valid tower reading (reader late, Wi-Fi drop, sensor fault): cool at 0 %
     // and don't feed NAN into the engine. A NAN in its filter never clears, and
     // the switcher rejects "nan" duties, which tripped its failsafe on 2026-12-14.
-    // When the reading comes back the engine starts over from a clean setup.
+    // After a short gap the engine carries on where it was: a reader reboot
+    // (about 8 s) used to zero the custom engine's integral, which had been
+    // holding ~95 %, so the tower warmed while it wound back up. Only a gap
+    // longer than ENGINE_RESET_GAP_MS starts the engine over from a clean setup.
+    const unsigned long ENGINE_RESET_GAP_MS = 2UL * 60 * 1000;
     static bool hadNan = false;
+    static unsigned long nanSince = 0;
     if( !isfinite( curTemp ) ) {
-        if( !hadNan )
+        if( !hadNan ) {
             rlog.printf( "%s %s: tower temp missing, duty 0 until it returns\n", tStr( now ), engineName );
+            nanSince = now;
+        }
         hadNan = true;
         curDutyPercent = 0;
         return;
     }
     if( hadNan ) {
-        rlog.printf( "%s %s: tower temp back, restarting engine\n", tStr( now ), engineName );
         hadNan = false;
-        needsSetup = true;
+        if( now - nanSince > ENGINE_RESET_GAP_MS ) {
+            rlog.printf( "%s %s: tower temp back after %lus, restarting engine\n", tStr( now ), engineName, ( now - nanSince ) / 1000 );
+            needsSetup = true;
+        } else {
+            rlog.printf( "%s %s: tower temp back after %lus, carrying on\n", tStr( now ), engineName, ( now - nanSince ) / 1000 );
+        }
     }
 
     // rounding
-	//    curTemp = roundf( curTemp * 100 ) / 100.0;
+    //    curTemp = roundf( curTemp * 100 ) / 100.0;
 
     if( needsSetup ) {
         rlog.printf( "%s Setup\n", engineName );
@@ -4169,8 +4419,10 @@ void runEngine( logicEngine engine, char *engineName ) {
     /* main tower temp checks */
     float error = curTemp - setPointT;
 
-    // value determines direction of temperature
-    double deltaT = dTracker( curTemp );
+    // tower slope in C per minute over the last minute (slopePerMin()), 0
+    // until there is enough data; positive = warming. No engine uses it yet.
+    const float slope = slopePerMin( CH_TOWER );
+    double deltaT = isfinite( slope ) ? slope : 0.0;
 
     /* Call the actual engine and update the global curDutyPercent */
     float duty = engine( curTemp, oldTemp, error, deltaT );
@@ -4186,11 +4438,11 @@ void runEngine( logicEngine engine, char *engineName ) {
     char tempStr[20];
     snprintf( tempStr, sizeof( tempStr ), "%6.3fC/%5.2fC", curTemp, setPointT );
 
-    char dutyStr[60];
-    snprintf( dutyStr, sizeof( dutyStr ), "duty: %6.2f%% (%6.2f%%) error: %f dT: %f", curDutyPercent, duty, error, deltaT );
+    char dutyStr[90];
+    snprintf( dutyStr, sizeof( dutyStr ), "duty: %6.2f%% (%6.2f%%) error: %f slope: %.4fC/min", curDutyPercent, duty, error, deltaT );
 
-
-    rlog.printf( "%s %s %s %s %s\n", tStr( now ), engineName, tempStr, dutyStr, (settingsChanged()) ? settingsStr:"" );
+    if( pidLog )
+        rlog.printf( "%s %s %s %s %s\n", tStr( now ), engineName, tempStr, dutyStr, ( settingsChanged() ) ? settingsStr : "" );
 
     oldTemp = curTemp;
     oldDutyPercent = curDutyPercent;
@@ -4203,10 +4455,10 @@ void runEngine( logicEngine engine, char *engineName ) {
 /* customLoop */
 /**************/
 
-float kDelay            = 30.0f;  // Sensor delay, seconds
-float tempFilterAlpha   = 0.25f;  // Temp low-pass (~4 s tau at 1 s samples)
-float rateFilterAlpha   = 0.05f;  // Rate low-pass
-float maxSlewPctPerSec  = 3.0f;   // Output rate limit, %/s (0 = disabled)
+float kDelay = 30.0f;          // Sensor delay, seconds
+float tempFilterAlpha = 0.25f; // Temp low-pass (~4 s tau at 1 s samples)
+float rateFilterAlpha = 0.05f; // Rate low-pass
+float maxSlewPctPerSec = 3.0f; // Output rate limit, %/s (0 = disabled)
 
 /*
  * Returns cooling power 0.0 .. 100.0 percent.
@@ -4214,31 +4466,30 @@ float maxSlewPctPerSec  = 3.0f;   // Output rate limit, %/s (0 = disabled)
  * kBias is applied here (not in runEngine) so anti-windup sees the real output.
  * oldTemp, e, deltaT are unused (kept for logicEngine signature compatibility).
  */
-float customEngine( float curTemp, float oldTemp, float e, double deltaT )
-{
-    static float iTerm        = 0.0f;   // integral contribution, in % output
-    static float tFilt        = 0.0f;   // filtered temperature
-    static float filteredRate = 0.0f;   // °C/s
-    static float lastOutput   = 0.0f;
+float customEngine( float curTemp, float oldTemp, float e, double deltaT ) {
+    static float iTerm = 0.0f;        // integral contribution, in % output
+    static float tFilt = 0.0f;        // filtered temperature
+    static float filteredRate = 0.0f; // °C/s
+    static float lastOutput = 0.0f;
     static unsigned long previous_ms = 0;
 
-    #define HIST_SIZE   16
-    #define RATE_WINDOW 10              // samples (~10 s); must be < HIST_SIZE
+#define HIST_SIZE 16
+#define RATE_WINDOW 10 // samples (~10 s); must be < HIST_SIZE
     static float history[HIST_SIZE];
-    static int   histIdx = 0, histCount = 0;
+    static int histIdx = 0, histCount = 0;
 
     unsigned long now_ms = millis();
 
     /* ---------- setup / reset ---------- */
     if( needsSetup ) {
-        previous_ms  = now_ms;
-        iTerm        = 0.0f;
-        tFilt        = curTemp;
+        previous_ms = now_ms;
+        iTerm = 0.0f;
+        tFilt = curTemp;
         filteredRate = 0.0f;
-        histIdx      = 0;
-        histCount    = 0;
-        lastOutput   = 0.0f;
-        needsSetup   = false;
+        histIdx = 0;
+        histCount = 0;
+        lastOutput = 0.0f;
+        needsSetup = false;
         return 0.0f;
     }
 
@@ -4254,7 +4505,8 @@ float customEngine( float curTemp, float oldTemp, float e, double deltaT )
 
     history[histIdx] = tFilt;
     histIdx = ( histIdx + 1 ) % HIST_SIZE;
-    if( histCount < HIST_SIZE ) histCount++;
+    if( histCount < HIST_SIZE )
+        histCount++;
 
     float rawRate = 0.0f;
     if( histCount > RATE_WINDOW ) {
@@ -4265,11 +4517,11 @@ float customEngine( float curTemp, float oldTemp, float e, double deltaT )
 
     /* ---------- prediction & error ---------- */
     float predicted = tFilt + filteredRate * kDelay;
-    float error     = predicted - setPointT;
+    float error = predicted - setPointT;
 
     /* ---------- PID terms ---------- */
     float pTerm = kP * error;
-    float dTerm = kD * filteredRate;              // D on measurement
+    float dTerm = kD * filteredRate; // D on measurement
     float iCand = constrain( iTerm + kI * error * dt, 0.0f, 100.0f );
 
     float out = kBias + pTerm + iCand + dTerm;
@@ -4283,23 +4535,19 @@ float customEngine( float curTemp, float oldTemp, float e, double deltaT )
 
     /* ---------- anti-windup (conditional integration) ---------- */
     bool limitedHigh = out > limited;
-    bool limitedLow  = out < limited;
-    if( ( !limitedHigh && !limitedLow ) ||
-        ( limitedHigh && error < 0.0f ) ||
-        ( limitedLow  && error > 0.0f ) ) {
+    bool limitedLow = out < limited;
+    if( ( !limitedHigh && !limitedLow ) || ( limitedHigh && error < 0.0f ) || ( limitedLow && error > 0.0f ) ) {
         iTerm = iCand;
     }
 
-    rlog.printf( "T:%.3f Tf:%.3f rate:%.5f pred:%.3f err:%.4f "
-                 "P:%.1f I:%.1f D:%.1f B:%.1f out:%.1f lim:%.1f ",
-                 curTemp, tFilt, filteredRate, predicted, error,
-                 pTerm, iTerm, dTerm, kBias, out, limited );
+    if( pidLog )
+        rlog.printf( "T:%.3f Tf:%.3f rate:%.5f pred:%.3f err:%.4f "
+                     "P:%.1f I:%.1f D:%.1f B:%.1f out:%.1f lim:%.1f ",
+                     curTemp, tFilt, filteredRate, predicted, error, pTerm, iTerm, dTerm, kBias, out, limited );
 
     lastOutput = limited;
     return limited;
 }
-
-
 
 float directionEngine( float curTemp, float oldTemp, float error, double deltaT ) {
     float duty;
@@ -4828,7 +5076,7 @@ void safetyCheck() {
     const float maxTemp = SAFETY_MAX_TEMP_C;
     const float minTemp = setPointM; // configured in the gem menu
 
-    static unsigned long disableTimeout[NUM_COOLERS];
+    static unsigned long disableUntil[NUM_COOLERS]; // millis() when each cooler may come back on
     static unsigned long lastLog = 0;
     static unsigned long missingSince = 0; // when the current run of missing readings began, 0 = none
     static bool missingPopupShown = false;
@@ -4842,11 +5090,26 @@ void safetyCheck() {
     unsigned long now = millis();
     const unsigned long timeoutLength = 60 * 1000; // 60 seconds defrost/cooloff period
 
-    // T0 cold tower, T1 hot tank, T5 Peltier cold out, T6 Peltier hot out and
-    // T7 radiator out. Each one covers all the coolers, so a fault on any of
+    // remoteTempTask() watchdog, see TEMP_TASK_STUCK_MS
+    const uint32_t beat = remoteTempBeatMs;
+    if( beat != 0 && now - beat > TEMP_TASK_STUCK_MS ) {
+        snprintf( stuckNote, sizeof( stuckNote ), "remoteTempTask stuck %lus at: %s", (unsigned long)( ( now - beat ) / 1000 ), (const char *)remoteTempStep );
+        stuckMagic = STUCK_MAGIC;
+        for( int c = 0; c < NUM_COOLERS; c++ )
+            disableChannel[c] = true;
+        rlog.printf( "%s. Restarting\n", stuckNote );
+        delay( 500 );
+        ESP.restart();
+    }
+    // A missing reading needs no defrost or cool-off: the coolers come back this
+    // long after the readings do. A temperature fault still gets timeoutLength.
+    const unsigned long MISSING_HOLD_MS = 5 * 1000;
+
+    // T0 cold tower, T5 Peltier cold out, T6 Peltier hot out and T7 radiator
+    // out. T1 is the room air and isn't checked: losing it changes nothing. Each one covers all the coolers, so a fault on any of
     // them turns them all off. A missing or stale reading is NAN and counts as
     // a fault. T2-T4 are not checked.
-    const int safetyChannels[] = { CH_TOWER, CH_HOT_TANK, CH_COLD_OUT, CH_HOT_OUT, CH_RAD_OUT };
+    const int safetyChannels[] = { CH_TOWER, CH_COLD_OUT, CH_HOT_OUT, CH_RAD_OUT };
 
     // Every faulted sensor goes into one message, so the popup shows them all
     // (one popup per sensor used to leave only the last one, T7, on screen).
@@ -4859,14 +5122,21 @@ void safetyCheck() {
 
     for( int i : safetyChannels ) {
         const float temp = tempC[i];
-        const bool noReading = !std::isfinite( temp );
+        // Check the age here too, not only in remoteTempTask(): if that task
+        // hangs, tempC[] keeps its last values and never goes NAN.
+        const uint32_t upd = tempUpdatedMs[i];
+        const bool tooOld = upd == 0 || millis() - upd > TEMP_STALE_MS;
+        if( tooOld && std::isfinite( temp ) )
+            snprintf( tempWhy[i], sizeof( tempWhy[i] ), "no update for %lu ms", upd ? (unsigned long)( millis() - upd ) : 0UL );
+        const bool noReading = tooOld || !std::isfinite( temp );
         if( !noReading )
             allNan = false;
 
         // if too hot or too cold (frozen water block) turn off all the coolers
         if( noReading || temp >= maxTemp || temp <= minTemp ) {
             if( !fault )
-                len = snprintf( buf, sizeof( buf ), "Coolers off for %lus:\n", timeoutLength / 1000 );
+                len = snprintf( buf, sizeof( buf ), "Coolers off (%lus after a temperature fault, %lus after readings return):\n", timeoutLength / 1000,
+                                MISSING_HOLD_MS / 1000 );
             fault = true;
             if( noReading )
                 missing = true;
@@ -4882,11 +5152,34 @@ void safetyCheck() {
                     len += snprintf( buf + len, sizeof( buf ) - len, "T%d %s at/below freeze limit: %.2fC\n", i, channelName( i ), temp );
             }
 
+            // Never shortens a hold that's already running (a temperature
+            // fault's 60 s is kept if a reading then also goes missing).
+            const unsigned long until = now + ( noReading ? MISSING_HOLD_MS : timeoutLength );
             for( int c = 0; c < NUM_COOLERS; c++ ) {
+                if( !disableChannel[c] || (long)( until - disableUntil[c] ) > 0 )
+                    disableUntil[c] = until;
                 disableChannel[c] = true;
-                disableTimeout[c] = now;
             }
         } // end error check
+    }
+
+    // switcher case temperature, see SWITCHER_MAX_TEMP_C. A missing reading
+    // (no sensor fitted) is not a fault.
+    {
+        const float st = switcherTempC;
+        if( isfinite( st ) && millis() - switcherTempMs < 30000 && st >= SWITCHER_MAX_TEMP_C ) {
+            if( !fault )
+                len = snprintf( buf, sizeof( buf ), "Coolers off (%lus after a temperature fault, %lus after readings return):\n", timeoutLength / 1000,
+                                MISSING_HOLD_MS / 1000 );
+            fault = true;
+            tempFault = true;
+            if( len < sizeof( buf ) )
+                len += snprintf( buf + len, sizeof( buf ) - len, "Switcher case too hot: %.1fC (fan?)\n", st );
+            for( int c = 0; c < NUM_COOLERS; c++ ) {
+                disableUntil[c] = now + timeoutLength;
+                disableChannel[c] = true;
+            }
+        }
     }
 
     if( missing ) {
@@ -4911,8 +5204,8 @@ void safetyCheck() {
     if( tempFault && logNow ) {
         popUp( buf, false ); // can't be blocking or channel will not be turned off
     } else if( missing && !missingPopupShown && !bootNan && now - missingSince >= MISSING_POPUP_MS ) {
-        snprintf( buf + strnlen( buf, sizeof( buf ) ), sizeof( buf ) - strnlen( buf, sizeof( buf ) ),
-                  "(no readings for %lus)\n", ( now - missingSince ) / 1000 );
+        snprintf( buf + strnlen( buf, sizeof( buf ) ), sizeof( buf ) - strnlen( buf, sizeof( buf ) ), "(no readings for %lus)\n",
+                  ( now - missingSince ) / 1000 );
         rlog.printf( "%s", buf );
         popUp( buf, false );
         missingPopupShown = true;
@@ -4920,9 +5213,9 @@ void safetyCheck() {
 
     for( int i = 0; i < NUM_COOLERS; i++ ) {
         // if the disable is old turn it off
-        if( disableChannel[i] && now - disableTimeout[i] > timeoutLength ) {
+        if( disableChannel[i] && (long)( now - disableUntil[i] ) > 0 ) {
             disableChannel[i] = false;
-            disableTimeout[i] = 0;
+            disableUntil[i] = 0;
         }
     }
 }
@@ -4965,12 +5258,16 @@ void setup() {
 
     rlog.begin( 100 );
     rlog.println( "Starting up..." );
+    if( stuckMagic == STUCK_MAGIC ) {
+        stuckNote[sizeof( stuckNote ) - 1] = 0;
+        rlog.printf( "Last restart: %s\n", stuckNote );
+        stuckMagic = 0;
+    }
 
     // I2C for SH1106.
     Wire.begin( I2C_SDA, I2C_SCL );
 
     encoder.begin( ENCODER_PIN_A, ENCODER_PIN_B, ENCODER_BUTTON, CONFIRM_BUTTON ); // can add three more buttons if needed
-
 
     // Initialize SH1106.
     u8g2.begin();
@@ -5022,6 +5319,8 @@ void setup() {
     menuPageMain.addMenuItem( menuItemKD );
     menuPageMain.addMenuItem( menuItemKBias );
     menuPageMain.addMenuItem( menuItemCurDutyPercent );
+    menuPageMain.addMenuItem( menuItemVolts );
+    menuPageMain.addMenuItem( menuItemVMax );
 
     for( int i = 0; i < NUM_COOLERS; i++ ) {
         snprintf( menuDisableChanLabel[i], sizeof( menuDisableChanLabel[i] ), "DisableC%d:", i + 1 );
@@ -5031,7 +5330,11 @@ void setup() {
 
     menuPageMain.addMenuItem( menuItemSetPointM );
     menuPageMain.addMenuItem( menuItemWaterMark );
+    menuPageMain.addMenuItem( menuItemVregAuto );
+    menuPageMain.addMenuItem( menuItemVregVctl );
+    menuPageMain.addMenuItem( menuItemPidLog );
 
+    menuPageMain.addMenuItem( menuItemShowVreg );
     menuPageMain.addMenuItem( menuItemShowLogs );
     menuPageMain.addMenuItem( menuItemShowMem );
     menuPageMain.addMenuItem( menuItemClearGraphs );
@@ -5041,8 +5344,10 @@ void setup() {
     menu.setMenuPageCurrent( menuPageMain );
 
     menuItemSetPointT.setPrecision( 1 );
+    menuItemVolts.setPrecision( 2 );
+    menuItemVMax.setPrecision( 1 );
     menuItemSetPointM.setPrecision( 1 );
-    menuItemWaterMark.setPrecision( 2 ); // A single mV count is about ~0.035C
+    menuItemWaterMark.setPrecision( 2 );
 
     menu.invertKeysDuringEdit();
     menu.init();
@@ -5087,7 +5392,7 @@ void setup() {
             rlog.println( "Using non volatile memory backup of graph data." );
         }
     }
-    
+
     pngEnc(); // allocate the PNG encoder in PSRAM before any task can use it
 
     // The temperatures come over Wi-Fi, so connect now instead of at the end of setup()
@@ -5133,7 +5438,7 @@ void setup() {
 
     if( !psramFound() ) {
         rlog.println( "PSRAM not found or not enabled" );
-        return;
+        abort();
     }
 
     for( int i = 0; i < numChannels; i++ ) {
@@ -5157,7 +5462,6 @@ void setup() {
 
     // wifi / networking stuff for the web portal
     setupWebServerRoutes();
-
 
     // loop/setup runs at priority 1 on my system
     // you can check it by uncommenting this line
@@ -5203,7 +5507,12 @@ void loop() {
     pollInputs();
     timer( "pollInputs", false );
 
-    if( curDutyPercent != oldDutyPercent ) {
+    // regulator voltage under Duty, to two decimals
+    const float vNow = vregFresh() && isfinite( vregVout ) ? roundf( vregVout * 100.0f ) / 100.0f : 0.0f;
+    const bool voltsChanged = vNow != menuVolts;
+    menuVolts = vNow;
+
+    if( curDutyPercent != oldDutyPercent || voltsChanged ) {
         // Don't draw the menu over an open popup. The popup still gets the
         // knob, so hiding it left the knob dead until button A closed it.
         if( popupActive ) {
@@ -5828,8 +6137,18 @@ steady so the duty sits between 88 and 97 %, and raises it when the duty is
 pinned at 100 % and the tower is warm. A Peltier's self heating goes with the
 square of its current, so a lower voltage at high duty cools more per watt
 than a high voltage at partial duty. See "Supply voltage regulator" above for
-the rules and limits (VREG_V_MIN 6 V, VREG_V_MAX 12 V). It's switched on and
+the rules and limits (VREG_V_MIN 6 V, vregVMax 12 V by default). It's switched on and
 off by "Auto supply voltage" on the web page, and the regulator's readings
 are shown under the loop diagram (/api/vreg). It has no safety role: if the
 regulator doesn't answer, nothing else changes.
+
+Dec 18, 2026
+
+T1 moved from the hot tank to the room air and is now the ambient
+temperature, "AM" on the TFT and OLED (it read between T7 and T3 in the tank,
+so it told us little). It's no longer in the safety check, so losing it
+leaves the coolers alone. It replaces the fixed 22 C room temperature in the
+tee heat-leak correction whenever it has a reading. The web page shows it as
+"T1 Ambient (room)" in the diagram and the "Tower and room" graphs, with the
+room minus tower and radiator out minus room differences.
 */
