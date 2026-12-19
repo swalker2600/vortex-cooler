@@ -407,10 +407,12 @@ const TempSource SENSOR_MAP[numChannels] = {
     { 0, 4 }, { 0, 5 }, { 0, 6 }, { 0, 7 }, // T4-T7
 };
 
-// A reading older than this is treated as missing. It has to cover one slow
-// poll (READER_TIMEOUT_MS) plus the reader's own scan time (about 1.6 s) plus
-// the 1 s poll interval, or a single lost packet trips safetyCheck().
-const uint32_t TEMP_STALE_MS = 8000;
+// A reading older than this is treated as missing. It has to cover a poll
+// that times out and is retried (2 x READER_TIMEOUT_MS plus the gap, about
+// 10 s: seen at 9.6 s on 2026-12-19) plus the reader's own scan time (about
+// 2 s) plus the 1 s poll interval, or one lost packet turns the coolers off.
+// The tanks change far too slowly for 20 s to matter.
+const uint32_t TEMP_STALE_MS = 20000;
 
 // Heat-leak correction for the inline tee sensors.
 // The thermistors sit in the dead-end third leg of brass barb tees. Heat from
