@@ -437,6 +437,25 @@ const float TEE_LEAK_K[numChannels] = {
     0.0, 0.0, 0.0, 0.0, // T0 CT, T1 AM, T2 RM, T3 HI
     0.0, 0.0, 0.0, 0.0, // T4 CI, T5 CO, T6 HO, T7 RO
 };
+// The factors in use: TEE_LEAK_K unless the heat leak test (coolerTests.h)
+// has measured and saved new ones.
+float leakK[numChannels] = {};
+
+// NTC calibration from the NTC cal test (coolerTests.h), saved in
+// Preferences: ln(true R25 / the reader's R25) per channel, 0 = none. The
+// reader converts with B 3950, so scaling R25 by f moves a reading to
+// 1 / (1 / T - ln(f) / B).
+const float NTC_B = 3950.0f;
+float ntcLnF[numChannels] = {};
+inline float ntcCorrect( int ch, float t ) {
+    if( ntcLnF[ch] == 0.0f || !isfinite( t ) )
+        return t;
+    return 1.0f / ( 1.0f / ( t + 273.15f ) - ntcLnF[ch] / NTC_B ) - 273.15f;
+}
+// the reader's own reading, and that after the NTC calibration but before the
+// heat-leak correction; tempC[] is after both. For the tests.
+volatile float rawTempC[numChannels] = { NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN };
+volatile float calTempC[numChannels] = { NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN };
 
 // HTTP connect and read timeout per reader. A slow answer just stretches that
 // poll; readings stay valid for TEMP_STALE_MS. The ESP32 resends a lost
@@ -667,9 +686,12 @@ bool pollReader( int reader ) {
 
             if( ok ) {
                 const float raw = c["temp_c"].as<float>();
-                const float k = TEE_LEAK_K[i];
+                const float cal = ntcCorrect( i, raw );
+                rawTempC[i] = raw;
+                calTempC[i] = cal;
+                const float k = leakK[i];
                 const float room = std::isfinite( tempC[CH_AMBIENT] ) ? tempC[CH_AMBIENT] : ROOM_TEMP_C;
-                const float t = ( raw - k * room ) / ( 1.0f - k );
+                const float t = ( cal - k * room ) / ( 1.0f - k );
                 tempC[i] = t;
                 lastGoodTempC[i] = t;
                 tempUpdatedMs[i] = now - age;
@@ -1675,9 +1697,23 @@ void setupRemoteTempTask() {
 }
 // handles the TFT display output
 
+bool testScreenOn();   // coolerTests.h
+void drawTestScreen(); // coolerTests.h
+
 void graphTask( void *parameter ) {
     for( ;; ) {
         unsigned long start = millis();
+
+        // a calibration test's status and results replace the graphs
+        if( testScreenOn() ) {
+            if( xSemaphoreTake( displayMutex, pdMS_TO_TICKS( 200 ) ) == pdTRUE ) {
+                drawTestScreen();
+                xSemaphoreGive( displayMutex );
+            }
+            needClear = true;
+            vTaskDelay( pdMS_TO_TICKS( 1000 ) );
+            continue;
+        }
 
         if( enableGraph ) {
             const int16_t headerHeight = 20;
@@ -2067,6 +2103,9 @@ static void loadSettings() {
     prefs.end();
 }
 
+// coolerTests.h: the user's own settings while a test holds the controls
+bool testHeldSettings( int &engine, float &duty, bool &vAuto, bool &vVctl, bool *disable );
+
 void saveSettings() {
     kP = constrain( kP, 0.0, 10000.0 );
     kI = constrain( kI, 0.0, 10000.0 );
@@ -2080,6 +2119,15 @@ void saveSettings() {
 
     rlog.println( "saveSettings()" );
 
+    // while a test runs, save the settings it will put back, not its own
+    int sEngine = curEngine;
+    float sDuty = curDutyPercent;
+    bool sVregAuto = vregAuto, sVregVctl = vregVctl;
+    bool sDisable[NUM_COOLERS];
+    for( int i = 0; i < NUM_COOLERS; i++ )
+        sDisable[i] = disableChan[i];
+    testHeldSettings( sEngine, sDuty, sVregAuto, sVregVctl, sDisable );
+
     writeFloat( "setPointT", setPointT );
     writeFloat( "setPointM", setPointM );
     writeFloat( "waterMark", waterMark );
@@ -2088,15 +2136,15 @@ void saveSettings() {
     writeFloat( "kI", kI );
     writeFloat( "kD", kD );
     writeFloat( "kBias", kBias );
-    writeFloat( "curDutyPercent", curDutyPercent );
-    writeFloat( "Engine", curEngine );
+    writeFloat( "curDutyPercent", sDuty );
+    writeFloat( "Engine", sEngine );
 
     writeBool( "autoZoom", autoZoom );
     writeInt( "curChannel", curChannel );
     writeInt( "curScale", curScale );
     writeBool( "enableGraph", enableGraph );
-    writeBool( "vregAuto", vregAuto );
-    writeBool( "vregVctl", vregVctl );
+    writeBool( "vregAuto", sVregAuto );
+    writeBool( "vregVctl", sVregVctl );
     writeFloat( "vregVMax", vregVMax );
     writeBool( "pidLog", pidLog );
 
@@ -2108,7 +2156,7 @@ void saveSettings() {
         //        writeBool(key, powerSetting[i]);
 
         snprintf( key, sizeof( key ), "disable%d", i );
-        writeBool( key, disableChan[i] );
+        writeBool( key, sDisable[i] );
     }
 
     prefs.end();
@@ -2278,6 +2326,9 @@ GEMItem menuItemShowVreg( "Show Vreg", showVreg );
 GEMItem menuItemClearGraphs( "Clear Graph", clearGraphs );
 GEMItem menuItemSaveGraphs( "Save Graph", saveGraphs );
 GEMItem menuItemLoadGraphs( "Load Graph", loadGraphs );
+
+// Peltier comparison, heat leak and NTC calibration tests: the "Tests" page
+#include "coolerTests.h"
 /**************/
 /* http stuff */
 /**************/
@@ -5307,7 +5358,8 @@ void setup() {
         return;
     }
 
-    loadSettings(); // load settings from non-volatile memory
+    loadSettings();    // load settings from non-volatile memory
+    loadCalibration(); // the tests' heat-leak factors and NTC calibration
 
     // Configure GEM.
 
@@ -5345,6 +5397,7 @@ void setup() {
     menuPageMain.addMenuItem( menuItemClearGraphs );
     menuPageMain.addMenuItem( menuItemSaveGraphs );
     menuPageMain.addMenuItem( menuItemLoadGraphs );
+    setupTestMenu();
 
     menu.setMenuPageCurrent( menuPageMain );
 
@@ -6156,4 +6209,14 @@ leaves the coolers alone. It replaces the fixed 22 C room temperature in the
 tee heat-leak correction whenever it has a reading. The web page shows it as
 "T1 Ambient (room)" in the diagram and the "Tower and room" graphs, with the
 room minus tower and radiator out minus room differences.
+
+Dec 21, 2026
+
+A "Tests" page in the GEM menu runs three calibration tests, with their
+progress, live readings and results on the TFT in place of the graphs (see
+coolerTests.h): a Peltier comparison (each Peltier alone, about 3.5 h), a
+heat leak test that measures the tee sensors' leak factors, and a one-point
+NTC calibration against a thermometer in each tank. The leak factors and NTC
+corrections they measure are saved in Preferences ("vortexcal") and applied
+to every reading; "Reset NTC cal" and "Reset leak cal" undo them.
 */
