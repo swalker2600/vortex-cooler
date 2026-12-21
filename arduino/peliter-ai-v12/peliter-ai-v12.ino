@@ -430,9 +430,12 @@ const uint32_t TEMP_STALE_MS = 20000;
 // The room temperature is T1 (ambient) when it has a reading, else ROOM_TEMP_C.
 // Set a channel's k to 0 to see its raw reading.
 const float ROOM_TEMP_C = 22.0;
+// 2026-12-21: all 0 while recalibrating after T0, T2, T4 and T5 changed to
+// 100k NTCs. The values for the old 10k sensors were T4 0.033, T5 0.049 and
+// T7 0.07.
 const float TEE_LEAK_K[numChannels] = {
-    0.0,   0.0,   0.0, 0.0,  // T0 CT, T1 AM, T2 RM, T3 HI
-    0.033, 0.049, 0.0, 0.07, // T4 CI, T5 CO, T6 HO, T7 RO
+    0.0, 0.0, 0.0, 0.0, // T0 CT, T1 AM, T2 RM, T3 HI
+    0.0, 0.0, 0.0, 0.0, // T4 CI, T5 CO, T6 HO, T7 RO
 };
 
 // HTTP connect and read timeout per reader. A slow answer just stretches that
