@@ -742,6 +742,8 @@ static void ntcTest() {
 
 // ---------------------------------------------------------------- task and menu
 
+void hideTestScreen();
+
 static void testTask( void *param ) {
     const int kind = (int)(intptr_t)param;
     rlog.printf( "%s started\n", TEST_TITLE[kind] );
@@ -757,6 +759,13 @@ static void testTask( void *param ) {
     testRow( 1, testStopReq ? TEST_ORANGE : GREEN, testStopReq ? "stopped" : "done" );
     rlog.printf( "%s %s\n", TEST_TITLE[kind], testStopReq ? "stopped" : "done" );
     testRunning = false;
+    // a stopped test goes back to the graphs after a moment; a finished one
+    // keeps its results on screen until "Hide test"
+    if( testStopReq ) {
+        vTaskDelay( pdMS_TO_TICKS( 3000 ) );
+        if( !testRunning )
+            hideTestScreen();
+    }
     vTaskDelete( nullptr );
 }
 
