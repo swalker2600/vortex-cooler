@@ -97,6 +97,9 @@ static const char *testDur( uint32_t ms ) {
 // ---------------------------------------------------------------- TFT
 
 bool testScreenOn() { return testScreen; }
+volatile bool adjustActive = false; // the "Adjust cal" screen has the knob
+// how often graphTask redraws the test screen: quicker while the knob is in use
+uint32_t testScreenPeriodMs() { return adjustActive ? 200 : 1000; }
 
 // called by graphTask with displayMutex held
 void drawTestScreen() {
@@ -879,10 +882,137 @@ GEMItem menuItemHideTest( "Hide test", hideTestScreen );
 GEMItem menuItemResetNtc( "Reset NTC cal", resetNtcCal );
 GEMItem menuItemResetLeak( "Reset leak cal", resetLeakCal );
 
+// ---------------------------------------------------------------- manual adjust
+
+// "Adjust cal": the knob trims one sensor at a time until the TFT agrees with a
+// thermometer. Turn = adjust by ADJ_STEP_C, next / back buttons = next or
+// previous sensor, knob click = save and exit, hold back for 2 s = exit
+// without saving. The trim is stored as the same R25 factor the NTC cal
+// test uses (ntcLnF[]), worked out so the reading moves by the offset shown
+// at the current temperature; leak corrections are applied after it as usual.
+const float ADJ_STEP_C = 0.05f;
+const uint32_t ADJ_CANCEL_HOLD_MS = 2000;
+static int adjCh = 0;
+static float adjOffset[numChannels]; // C, at the reading when it was set
+static float adjLnF[numChannels];    // working copy of ntcLnF[]
+static float adjSavedLnF[numChannels];
+static uint32_t adjBackDownMs = 0;
+static uint32_t adjLastDrawMs = 0;
+
+static float adjCorrect( int ch, float raw ) {
+    if( adjLnF[ch] == 0.0f || !isfinite( raw ) )
+        return raw;
+    return 1.0f / ( 1.0f / ( raw + 273.15f ) - adjLnF[ch] / NTC_B ) - 273.15f;
+}
+
+static void adjDraw() {
+    const float raw = rawTempC[adjCh];
+    const float cal = adjCorrect( adjCh, raw );
+    char name[8];
+    snprintf( name, sizeof( name ), "T%d %s", adjCh, channelName( adjCh ) );
+    testRow( 1, WHITE, "%-8s %d/%d", name, adjCh + 1, numChannels );
+    if( isfinite( cal ) )
+        testRow( 2, TEST_YELLOW, "temp   %7.2fC", cal );
+    else
+        testRow( 2, TEST_ORANGE, "temp   no reading" );
+    testRow( 4, WHITE, "cal    %+7.2fC", isfinite( raw ) ? cal - raw : adjOffset[adjCh] );
+    testRow( 5, GREY, "raw    %7.2fC", raw );
+    testRow( 6, GREY, "R25  x %7.4f", expf( adjLnF[adjCh] ) );
+    testRow( 7, adjLnF[adjCh] != adjSavedLnF[adjCh] ? TEST_CYAN : GREY, "%s", adjLnF[adjCh] != adjSavedLnF[adjCh] ? "changed" : "" );
+    testRow( 8, GREY, "knob adj  back/next" );
+    testRow( 9, GREY, "click save, hold bk" );
+    adjLastDrawMs = millis();
+}
+
+static void adjSelect( int ch ) {
+    adjCh = ( ch + numChannels ) % numChannels;
+    adjDraw();
+}
+
+void startAdjust() {
+    if( testRunning ) {
+        popUp( String( TEST_TITLE[testKind] ) + "\nis running.\nStop it first.", false );
+        return;
+    }
+    for( int i = 0; i < numChannels; i++ ) {
+        adjLnF[i] = adjSavedLnF[i] = ntcLnF[i];
+        adjOffset[i] = 0;
+    }
+    for( int r = 0; r < TEST_ROWS; r++ )
+        testRow( r, WHITE, "" );
+    testRow( 0, TEST_YELLOW, "ADJUST CALIBRATION" );
+    testSetProgress( -1 );
+    adjBackDownMs = 0;
+    adjustActive = true;
+    testScreenClear = true;
+    testScreen = true;
+    adjSelect( CH_TOWER );
+}
+
+static void adjFinish( bool save ) {
+    adjustActive = false;
+    if( save ) {
+        int changed = 0;
+        for( int i = 0; i < numChannels; i++ ) {
+            if( adjLnF[i] != ntcLnF[i] ) {
+                rlog.printf( "Adjust cal: %s R25 x %.4f -> x %.4f\n", channelName( i ), expf( ntcLnF[i] ), expf( adjLnF[i] ) );
+                changed++;
+            }
+            ntcLnF[i] = adjLnF[i];
+        }
+        if( changed )
+            saveCalibration();
+        rlog.printf( "Adjust cal: %d channel(s) changed, saved\n", changed );
+    } else {
+        rlog.println( "Adjust cal: cancelled, nothing changed" );
+    }
+    hideTestScreen();
+    popUp( save ? "Calibration saved." : "Calibration not\nchanged.", false );
+}
+
+// pollInputs() hands the knob and buttons here while the adjust screen is up:
+// A = knob click, B = next (confirm button), C = back button
+void adjustInput( int detents, bool clickA, bool nextB, bool backPressedC, bool backHeldC ) {
+    if( detents ) {
+        const float raw = rawTempC[adjCh];
+        if( isfinite( raw ) ) {
+            // move the corrected reading by whole steps from where it is now
+            const float target = adjCorrect( adjCh, raw ) + detents * ADJ_STEP_C;
+            adjLnF[adjCh] = NTC_B * ( 1.0f / ( raw + 273.15f ) - 1.0f / ( target + 273.15f ) );
+            adjOffset[adjCh] = target - raw;
+        }
+        adjDraw();
+    }
+    if( nextB )
+        adjSelect( adjCh + 1 );
+    if( backPressedC )
+        adjSelect( adjCh - 1 );
+    if( backHeldC ) {
+        if( !adjBackDownMs )
+            adjBackDownMs = millis();
+        else if( millis() - adjBackDownMs > ADJ_CANCEL_HOLD_MS ) {
+            adjBackDownMs = 0;
+            adjFinish( false );
+            return;
+        }
+    } else {
+        adjBackDownMs = 0;
+    }
+    if( clickA ) {
+        adjFinish( true );
+        return;
+    }
+    if( millis() - adjLastDrawMs > 500 )
+        adjDraw(); // the live reading
+}
+
+GEMItem menuItemAdjust( "Adjust cal", startAdjust );
+
 void setupTestMenu() {
     if( !testMutex )
         testMutex = xSemaphoreCreateMutex();
     menuPageTests.setParentMenuPage( menuPageMain );
+    menuPageTests.addMenuItem( menuItemAdjust );
     menuPageTests.addMenuItem( menuItemPeltierTest );
     menuPageTests.addMenuItem( menuItemLeakTest );
     menuPageTests.addMenuItem( menuItemNtcTest );

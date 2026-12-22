@@ -1720,8 +1720,9 @@ void setupRemoteTempTask() {
 }
 // handles the TFT display output
 
-bool testScreenOn();   // coolerTests.h
-void drawTestScreen(); // coolerTests.h
+bool testScreenOn();           // coolerTests.h
+void drawTestScreen();         // coolerTests.h
+uint32_t testScreenPeriodMs(); // coolerTests.h
 
 void graphTask( void *parameter ) {
     for( ;; ) {
@@ -1734,7 +1735,7 @@ void graphTask( void *parameter ) {
                 xSemaphoreGive( displayMutex );
             }
             needClear = true;
-            vTaskDelay( pdMS_TO_TICKS( 1000 ) );
+            vTaskDelay( pdMS_TO_TICKS( testScreenPeriodMs() ) );
             continue;
         }
 
@@ -4364,6 +4365,18 @@ void popUpHandle() {
 void pollInputs() {
     encoder.update();
 
+    // the "Adjust cal" screen (coolerTests.h) takes the knob and all buttons
+    if( adjustActive && !popupActive ) {
+        int32_t d = encoder.detents();
+        encoder.setDetents( 0 );
+        const bool a = encoder.takeButtonAPressed();
+        const bool b = encoder.takeButtonBPressed();
+        const bool c = encoder.takeButtonCPressed();
+        adjustInput( (int)d, a, b, c, encoder.isButtonCHeld() );
+        return;
+    }
+    encoder.takeButtonCPressed(); // back isn't used by the menu
+
     // Button A is GEM_KEY_OK and closes the popup.
     if( encoder.takeButtonAPressed() ) {
         if( popupActive ) {
@@ -5352,7 +5365,8 @@ void setup() {
     // I2C for SH1106.
     Wire.begin( I2C_SDA, I2C_SCL );
 
-    encoder.begin( ENCODER_PIN_A, ENCODER_PIN_B, ENCODER_BUTTON, CONFIRM_BUTTON ); // can add three more buttons if needed
+    // A = knob click, B = confirm, C = back (used by "Adjust cal")
+    encoder.begin( ENCODER_PIN_A, ENCODER_PIN_B, ENCODER_BUTTON, CONFIRM_BUTTON, BACK_BUTTON );
 
     // Initialize SH1106.
     u8g2.begin();
