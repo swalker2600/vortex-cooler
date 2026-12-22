@@ -166,28 +166,30 @@ const int SWITCHER_CH[NUM_COOLERS] = { 0, 1, 2, 3, 4 }; // cooler C1-C5 -> switc
 // T0-T7 are the eight channels of the thermistor-reader board, read over
 // Wi-Fi, see "Remote temperatures" below. There are two coolant loops:
 //
-//   Cold loop: cold tower bottom -> cold pump -> T4 -> Peltier cold blocks
-//              -> T5 -> top of the cold tower -> down the tower
-//   Hot loop:  hot tank -> hot pump -> T3 -> Peltier hot blocks -> T6
-//              -> radiator 1 -> T2 -> radiator 2 -> T7 -> back into the hot tank
+//   Cold loop: cold tower bottom -> cold pump -> T2 -> Peltier cold blocks
+//              -> T1 -> top of the cold tower -> down the tower
+//   Hot loop:  hot tank -> hot pump -> T4 -> Peltier hot blocks -> T5
+//              -> radiator 1 -> T6 -> radiator 2 -> T7 -> back into the hot tank
 //
-// T0 sits inside the tower. T1 is in the room air, for the ambient temperature
-// (it was in the hot tank until 2026-12-18, where it always read between T7 and
-// T3). The others are inline tees in the hose between two parts, so each one
-// reads the water flowing between them. The short names are what the TFT and OLED show (two characters).
+// T0 sits inside the tower. T3 is in the room air, for the ambient temperature.
+// The others are inline tees in the hose between two parts, so each one reads
+// the water flowing between them. 2026-12-21: rewired so the cold side (T0-T2)
+// is on 10k NTCs, the best match for the reader's 39k dividers near 0 C, and
+// the hot side (T4, T5, T7) on 100k; T3 and T6 are 10k. The short names are what the TFT and OLED show (two characters).
 
 const int numChannels = 8;
 
 const int CH_TOWER = 0;    // T0 "CT" inside the cold tower, the control/PID input
-const int CH_AMBIENT = 1;  // T1 "AM" room air (ambient), not in a loop
-const int CH_RAD_MID = 2;  // T2 "RM" between radiator 1 and radiator 2
-const int CH_HOT_IN = 3;   // T3 "HI" hot pump -> Peltier hot blocks
-const int CH_COLD_IN = 4;  // T4 "CI" cold pump -> Peltier cold blocks
-const int CH_COLD_OUT = 5; // T5 "CO" Peltier cold blocks -> top of the tower
-const int CH_HOT_OUT = 6;  // T6 "HO" Peltier hot blocks -> radiator 1
+const int CH_COLD_OUT = 1; // T1 "CO" Peltier cold blocks -> top of the tower
+const int CH_COLD_IN = 2;  // T2 "CI" cold pump -> Peltier cold blocks
+const int CH_AMBIENT = 3;  // T3 "AM" room air (ambient), not in a loop
+const int CH_HOT_IN = 4;   // T4 "HI" hot pump -> Peltier hot blocks
+const int CH_HOT_OUT = 5;  // T5 "HO" Peltier hot blocks -> radiator 1
+const int CH_RAD_MID = 6;  // T6 "RM" between radiator 1 and radiator 2
 const int CH_RAD_OUT = 7;  // T7 "RO" radiator 2 -> hot tank
-// Only T0 drives the control. safetyCheck() watches T0, T5, T6 and T7. T1 is
-// used to correct the tee sensors for heat leaking in from the room.
+// Only T0 drives the control. safetyCheck() watches the tower, cold out, hot
+// out and radiator out. The ambient (T3) is used to correct the tee sensors
+// for heat leaking in from the room.
 
 // safetyCheck() turns every cooler off when a watched sensor reaches this.
 // It applies to all of them.
@@ -267,7 +269,7 @@ cypher table for the names:
 */
 
 SelectOptionInt channelOptions[] = {
-    { "All", -1 }, { "CT", 0 }, { "AM", 1 }, { "RM", 2 }, { "HI", 3 }, { "CI", 4 }, { "CO", 5 }, { "HO", 6 }, { "RO", 7 },
+    { "All", -1 }, { "CT", 0 }, { "CO", 1 }, { "CI", 2 }, { "AM", 3 }, { "HI", 4 }, { "HO", 5 }, { "RM", 6 }, { "RO", 7 },
 };
 
 SelectOptionInt engineOptions[] = {
@@ -427,15 +429,15 @@ const uint32_t TEMP_STALE_MS = 20000;
 // run gave 3.4 % and 5.1 %), with no fixed offset. The hot-side tees run close
 // to room temperature, so their error is tiny and they are left at 0.
 // Being 3 C off on the room temperature moves T4/T5 by only about 0.1-0.15 C.
-// The room temperature is T1 (ambient) when it has a reading, else ROOM_TEMP_C.
+// The room temperature is T3 (ambient) when it has a reading, else ROOM_TEMP_C.
 // Set a channel's k to 0 to see its raw reading.
 const float ROOM_TEMP_C = 22.0;
-// 2026-12-21: all 0 while recalibrating after T0, T2, T4 and T5 changed to
-// 100k NTCs. The values for the old 10k sensors were T4 0.033, T5 0.049 and
-// T7 0.07.
+// 2026-12-21: all 0 while recalibrating after the sensors were changed and
+// rewired. The values measured for the old 10k sensors were cold in 0.033,
+// cold out 0.049 and radiator out 0.07.
 const float TEE_LEAK_K[numChannels] = {
-    0.0, 0.0, 0.0, 0.0, // T0 CT, T1 AM, T2 RM, T3 HI
-    0.0, 0.0, 0.0, 0.0, // T4 CI, T5 CO, T6 HO, T7 RO
+    0.0, 0.0, 0.0, 0.0, // T0 CT, T1 CO, T2 CI, T3 AM
+    0.0, 0.0, 0.0, 0.0, // T4 HI, T5 HO, T6 RM, T7 RO
 };
 // The factors in use: TEE_LEAK_K unless the heat leak test (coolerTests.h)
 // has measured and saved new ones.
@@ -1904,7 +1906,7 @@ void drawAdcDisplay() {
 
     if( logNow ) {
         Serial.println();
-        Serial.printf( "Peltier cold out - hot out (T5 - T6): %7.3f\n", tempC[CH_COLD_OUT] - tempC[CH_HOT_OUT] );
+        Serial.printf( "Peltier cold out - hot out (T1 - T5): %7.3f\n", tempC[CH_COLD_OUT] - tempC[CH_HOT_OUT] );
         Serial.printf( "\nTower 60 Second Slope: %0.6f C/M  duty: %6.3f%%\n", slopePerMin( CH_TOWER ), curDutyPercent );
         Serial.println( "=====\n" );
 
@@ -2577,17 +2579,17 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
   <section id="loops" class="card">
     <svg viewBox="0 0 1000 600" role="img" aria-label="Coolant loops with live temperatures">
       <!-- pipes: drawn first so parts and tags sit on top -->
-      <!-- cold: tower bottom -> cold pump -> T4 -> Peltier cold in -->
+      <!-- cold: tower bottom -> cold pump -> T2 -> Peltier cold in -->
       <path id="pColdIn" class="pipe cold" d="M100 470 V530 H440 V420"/>
-      <!-- cold: Peltier cold out -> T5 -> tower top -->
+      <!-- cold: Peltier cold out -> T1 -> tower top -->
       <path id="pColdOut" class="pipe cold" d="M440 170 V40 H100 V90"/>
-      <!-- hot: Peltier hot out -> T6 -> radiator 1 top -->
+      <!-- hot: Peltier hot out -> T5 -> radiator 1 top -->
       <path id="pHotOut" class="pipe hot" d="M520 170 V40 H660 V90"/>
-      <!-- hot: radiator 1 bottom -> T2 -> radiator 2 bottom -->
+      <!-- hot: radiator 1 bottom -> T6 -> radiator 2 bottom -->
       <path id="pRadMid" class="pipe hot" d="M660 450 V490 H820 V450"/>
       <!-- hot: radiator 2 top -> T7 -> hot tank -->
       <path id="pRadOut" class="pipe hot" d="M820 90 V40 H940 V320"/>
-      <!-- hot: tank -> hot pump -> T3 -> Peltier hot in -->
+      <!-- hot: tank -> hot pump -> T4 -> Peltier hot in -->
       <path id="pHotIn" class="pipe hot" d="M940 470 V560 H520 V420"/>
       <g>
         <use href="#pColdIn" class="flow"/><use href="#pColdOut" class="flow"/>
@@ -2621,7 +2623,7 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       <rect class="part" x="890" y="320" width="100" height="150" rx="10"/>
       <text class="partLabel" x="940" y="345">Hot tank</text>
 
-      <!-- room air (T1) -->
+      <!-- room air (T3) -->
       <text class="partLabel" x="740" y="30" style="font-size:13px">Room</text>
 
       <!-- pumps -->
@@ -2730,12 +2732,12 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
 <script>
   const names = [
     'T0 Cold tower',
-    'T1 Ambient (room)',
-    'T2 Between radiators',
-    'T3 Hot in (pump \u2192 Peltier)',
-    'T4 Cold in (pump \u2192 Peltier)',
-    'T5 Cold out (Peltier \u2192 tower)',
-    'T6 Hot out (Peltier \u2192 radiator 1)',
+    'T1 Cold out (Peltier \u2192 tower)',
+    'T2 Cold in (pump \u2192 Peltier)',
+    'T3 Ambient (room)',
+    'T4 Hot in (pump \u2192 Peltier)',
+    'T5 Hot out (Peltier \u2192 radiator 1)',
+    'T6 Between radiators',
     'T7 Radiator out (\u2192 tank)'
   ];
   const $ = id => document.getElementById(id);
@@ -2802,8 +2804,8 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       'Peltier supply (power meter). Duty per cooler: ' + d.map(x => x.toFixed(1) + ' %').join(', ');
   }
 
-  // cold tower (T0) and room (T1) show their rate of change over the last minute
-  const SLOPE_CHANNELS = [0, 1];
+  // cold tower (T0) and room (T3) show their rate of change over the last minute
+  const SLOPE_CHANNELS = [0, 3];
   let lastSlopes = [];
   function fmtSlope(v) {
     if (!Number.isFinite(v)) return '--';
@@ -2821,11 +2823,11 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
     return card;
   }
 
-  [4,5].forEach(ch => $('coldGraphs').appendChild(makeCard(ch)));
-  [3,6].forEach(ch => $('hotGraphs').appendChild(makeCard(ch)));
+  [2,1].forEach(ch => $('coldGraphs').appendChild(makeCard(ch)));
+  [4,5].forEach(ch => $('hotGraphs').appendChild(makeCard(ch)));
   $('towerGraph').appendChild(makeCard(0));
-  $('tankGraph').appendChild(makeCard(1));
-  $('radGraphsA').appendChild(makeCard(2));
+  $('tankGraph').appendChild(makeCard(3));
+  $('radGraphsA').appendChild(makeCard(6));
   $('radGraphsB').appendChild(makeCard(7));
 
   // ---- coolant loop diagram ----
@@ -2838,15 +2840,15 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
   }
 
   // where each sensor is drawn: tee = dot on the pipe (or inside a part for
-  // T0, and T1 in the room air), tag = centre of the reading box
+  // T0, and T3 in the room air), tag = centre of the reading box
   const sensors = [
     {ch: 0, loop: 'cold', tee: [100, 290], tag: [100, 230], inside: true},
-    {ch: 1, loop: 'room', tee: [740, 62],  tag: [740, 62],  inside: true},
-    {ch: 2, loop: 'hot',  tee: [740, 490], tag: [740, 525]},
-    {ch: 3, loop: 'hot',  tee: [600, 560], tag: [600, 525]},
-    {ch: 4, loop: 'cold', tee: [330, 530], tag: [330, 495]},
-    {ch: 5, loop: 'cold', tee: [270, 40],  tag: [270, 75]},
-    {ch: 6, loop: 'hot',  tee: [580, 40],  tag: [580, 75]},
+    {ch: 3, loop: 'room', tee: [740, 62],  tag: [740, 62],  inside: true},
+    {ch: 6, loop: 'hot',  tee: [740, 490], tag: [740, 525]},
+    {ch: 4, loop: 'hot',  tee: [600, 560], tag: [600, 525]},
+    {ch: 2, loop: 'cold', tee: [330, 530], tag: [330, 495]},
+    {ch: 1, loop: 'cold', tee: [270, 40],  tag: [270, 75]},
+    {ch: 5, loop: 'hot',  tee: [580, 40],  tag: [580, 75]},
     {ch: 7, loop: 'hot',  tee: [940, 200], tag: [940, 165]},
   ];
   const tagText = [];
@@ -2895,13 +2897,13 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
     });
     const t = lastTemps;
     $('loopStats').innerHTML =
-      `<span>Peltier hot rise (T6\u2212T3): <b>${fmtDelta(t[6], t[3])}</b></span>` +
-      `<span>Peltier cold drop (T4\u2212T5): <b>${fmtDelta(t[4], t[5])}</b></span>` +
-      `<span>Radiators remove (T6\u2212T7): <b>${fmtDelta(t[6], t[7])}</b></span>` +
-      `<span>Room \u2212 cold tower (T1\u2212T0): <b>${fmtDelta(t[1], t[0])}</b></span>` +
-      `<span>Radiator out \u2212 room (T7\u2212T1): <b>${fmtDelta(t[7], t[1])}</b></span>` +
+      `<span>Peltier hot rise (T5\u2212T4): <b>${fmtDelta(t[5], t[4])}</b></span>` +
+      `<span>Peltier cold drop (T2\u2212T1): <b>${fmtDelta(t[2], t[1])}</b></span>` +
+      `<span>Radiators remove (T5\u2212T7): <b>${fmtDelta(t[5], t[7])}</b></span>` +
+      `<span>Room \u2212 cold tower (T3\u2212T0): <b>${fmtDelta(t[3], t[0])}</b></span>` +
+      `<span>Radiator out \u2212 room (T7\u2212T3): <b>${fmtDelta(t[7], t[3])}</b></span>` +
       `<span>Cold tower slope: <b>${fmtSlope(lastSlopes[0])}</b></span>` +
-      `<span>Room slope: <b>${fmtSlope(lastSlopes[1])}</b></span>`;
+      `<span>Room slope: <b>${fmtSlope(lastSlopes[3])}</b></span>`;
   }
 
   async function updateFans() {
@@ -5161,8 +5163,8 @@ void safetyCheck() {
     // long after the readings do. A temperature fault still gets timeoutLength.
     const unsigned long MISSING_HOLD_MS = 5 * 1000;
 
-    // T0 cold tower, T5 Peltier cold out, T6 Peltier hot out and T7 radiator
-    // out. T1 is the room air and isn't checked: losing it changes nothing. Each one covers all the coolers, so a fault on any of
+    // T0 cold tower, T1 Peltier cold out, T5 Peltier hot out and T7 radiator
+    // out. T3 is the room air and isn't checked: losing it changes nothing. Each one covers all the coolers, so a fault on any of
     // them turns them all off. A missing or stale reading is NAN and counts as
     // a fault. T2-T4 are not checked.
     const int safetyChannels[] = { CH_TOWER, CH_COLD_OUT, CH_HOT_OUT, CH_RAD_OUT };
@@ -6209,6 +6211,14 @@ leaves the coolers alone. It replaces the fixed 22 C room temperature in the
 tee heat-leak correction whenever it has a reading. The web page shows it as
 "T1 Ambient (room)" in the diagram and the "Tower and room" graphs, with the
 room minus tower and radiator out minus room differences.
+
+Dec 21, 2026 (sensors)
+
+The thermistors were rewired: T0 cold tower, T1 cold out, T2 cold in, T3
+ambient, T4 hot in, T5 hot out, T6 between the radiators, T7 radiator out.
+The cold side (T0-T2) is on 10k NTCs, which suit the reader's 39k dividers
+best near 0 C. The code uses the CH_ names, so only the table, the web page's
+lists and the tests' reference tables changed.
 
 Dec 21, 2026
 

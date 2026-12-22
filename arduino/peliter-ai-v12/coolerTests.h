@@ -3,7 +3,7 @@
 //
 //  Peltier test   Compares the Peltiers' cooling with each other. All five
 //                 share the cold block, so one Peltier running alone shows up
-//                 as the water's drop across it, T4 CI - T5 CO. Each runs alone
+//                 as the water's drop across it, cold in - cold out. Each runs alone
 //                 at 100 % for PT_SLICE_MS, in a shuffled order, between
 //                 all-off slices, for PT_ROUNDS rounds. Only the last
 //                 PT_SLICE_MS - PT_SETTLE_MS of a slice counts, and each
@@ -16,10 +16,11 @@
 //                 logs while the loops drift back to room temperature with the
 //                 pumps running. A sensor reads water + k * (room - water), so
 //                 fitting (reading - water) against (room - water) gives k.
-//                 The cold-loop tees (T4, T5) are fitted against T0, which has
-//                 no tee. The hot loop has no tee-free sensor, so T2, T6 and T7
-//                 are fitted against T3 (with T3's own factor taken as it is,
-//                 0 by default) and T3 itself isn't fitted. Several hours.
+//                 The cold-loop tees (cold in, cold out) are fitted against the
+//                 tower, which has no tee. The hot loop has no tee-free sensor,
+//                 so hot out, between the radiators and radiator out are fitted
+//                 against hot in (with its own factor taken as it is, 0 by
+//                 default) and hot in itself isn't fitted. Several hours.
 //
 //  NTC cal        One-point calibration of every thermistor against a
 //                 thermometer. "NTC cal" turns the Peltiers off and waits for
@@ -28,8 +29,9 @@
 //                 tanks, enter them as "Cold ref" and "Hot ref", and press
 //                 "NTC measure" (which also skips the wait). It averages a
 //                 minute of readings and works out each sensor's R25 correction
-//                 (ntcLnF[]): T0, T4, T5 against the cold reference, T3, T6, T7
-//                 against the hot one, and T1, T2 (no reference) take the
+//                 (ntcLnF[]): the cold loop against the cold reference, hot in,
+//                 hot out and radiator out against the hot one, and ambient and
+//                 between the radiators (no reference) take the
 //                 average of the others.
 //
 // The results are applied and saved when a test finishes. While a test runs it
@@ -443,7 +445,8 @@ const float LK_END_GAP_C = 2.0f; // stop once the cold loop is this close to the
 const float LK_MIN_X_C = 1.0f;   // only use samples at least this far from the room
 const uint32_t LK_POLL_MS = 10000;
 // reference for each channel's water temperature: -1 = not fitted
-static const int LK_REF[numChannels] = { -1, -1, CH_HOT_IN, -1, CH_TOWER, CH_TOWER, CH_HOT_IN, CH_HOT_IN };
+// T0 CT, T1 CO, T2 CI, T3 AM, T4 HI, T5 HO, T6 RM, T7 RO
+static const int LK_REF[numChannels] = { -1, CH_TOWER, CH_TOWER, -1, -1, CH_HOT_IN, CH_HOT_IN, CH_HOT_IN };
 
 struct LkFit {
     double n, sx, sy, sxx, sxy, syy, xmin, xmax;
@@ -567,7 +570,8 @@ const int NTC_WINDOW = 60;                // samples in the settling slope, ever
 const uint32_t NTC_SAMPLE_MS = 10000;     // so the slope is over 10 minutes
 const uint32_t NTC_SETTLE_MAX_MS = 4UL * 3600 * 1000;
 // 1 = cold tank reference, 2 = hot tank, 0 = none (takes the average)
-static const uint8_t NTC_GROUP[numChannels] = { 1, 0, 0, 2, 1, 1, 2, 2 };
+// T0 CT, T1 CO, T2 CI, T3 AM, T4 HI, T5 HO, T6 RM, T7 RO
+static const uint8_t NTC_GROUP[numChannels] = { 1, 1, 1, 0, 2, 2, 0, 2 };
 
 // least-squares slope in C per minute of the last `count` samples of a ring
 static float ntcSlope( const float *ring, int head, int count ) {
