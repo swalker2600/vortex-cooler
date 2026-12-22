@@ -17,10 +17,8 @@
 //                 pumps running. A sensor reads water + k * (room - water), so
 //                 fitting (reading - water) against (room - water) gives k.
 //                 The cold-loop tees (cold in, cold out) are fitted against the
-//                 tower, which has no tee. The hot loop has no tee-free sensor,
-//                 so hot out, between the radiators and radiator out are fitted
-//                 against hot in (with its own factor taken as it is, 0 by
-//                 default) and hot in itself isn't fitted. Several hours.
+//                 tower and the hot-loop tees against the hot tank (T3), which
+//                 have no tees. The room is roomTempC(). Several hours.
 //
 //  NTC cal        One-point calibration of every thermistor against a
 //                 thermometer. "NTC cal" turns the Peltiers off and waits for
@@ -29,9 +27,9 @@
 //                 tanks, enter them as "Cold ref" and "Hot ref", and press
 //                 "NTC measure" (which also skips the wait). It averages a
 //                 minute of readings and works out each sensor's R25 correction
-//                 (ntcLnF[]): the cold loop against the cold reference, hot in,
-//                 hot out and radiator out against the hot one, and ambient and
-//                 between the radiators (no reference) take the
+//                 (ntcLnF[]): the cold loop against the cold reference and the
+//                 hot loop against the hot one. A channel with no reference
+//                 (none now) would take the
 //                 average of the others.
 //
 // The results are applied and saved when a test finishes. While a test runs it
@@ -445,8 +443,8 @@ const float LK_END_GAP_C = 2.0f; // stop once the cold loop is this close to the
 const float LK_MIN_X_C = 1.0f;   // only use samples at least this far from the room
 const uint32_t LK_POLL_MS = 10000;
 // reference for each channel's water temperature: -1 = not fitted
-// T0 CT, T1 CO, T2 CI, T3 AM, T4 HI, T5 HO, T6 RM, T7 RO
-static const int LK_REF[numChannels] = { -1, CH_TOWER, CH_TOWER, -1, -1, CH_HOT_IN, CH_HOT_IN, CH_HOT_IN };
+// T0 CT, T1 CO, T2 CI, T3 HT, T4 HI, T5 HO, T6 RM, T7 RO
+static const int LK_REF[numChannels] = { -1, CH_TOWER, CH_TOWER, -1, CH_HOT_TANK, CH_HOT_TANK, CH_HOT_TANK, CH_HOT_TANK };
 
 struct LkFit {
     double n, sx, sy, sxx, sxy, syy, xmin, xmax;
@@ -494,7 +492,7 @@ static void leakTest() {
     testRow( 1, WHITE, "drifting, coolers off" );
     while( !testStopReq && millis() - d0 < LK_DRIFT_MAX_MS ) {
         testDriveOnly( -1 );
-        const float room = calTempC[CH_AMBIENT];
+        const float room = roomTempC();
         for( int i = 0; i < numChannels; i++ ) {
             const int ref = LK_REF[i];
             if( ref < 0 || !isfinite( room ) || !isfinite( calTempC[i] ) || !isfinite( calTempC[ref] ) )
@@ -570,8 +568,8 @@ const int NTC_WINDOW = 60;                // samples in the settling slope, ever
 const uint32_t NTC_SAMPLE_MS = 10000;     // so the slope is over 10 minutes
 const uint32_t NTC_SETTLE_MAX_MS = 4UL * 3600 * 1000;
 // 1 = cold tank reference, 2 = hot tank, 0 = none (takes the average)
-// T0 CT, T1 CO, T2 CI, T3 AM, T4 HI, T5 HO, T6 RM, T7 RO
-static const uint8_t NTC_GROUP[numChannels] = { 1, 1, 1, 0, 2, 2, 0, 2 };
+// T0 CT, T1 CO, T2 CI, T3 HT, T4 HI, T5 HO, T6 RM, T7 RO
+static const uint8_t NTC_GROUP[numChannels] = { 1, 1, 1, 2, 2, 2, 2, 2 };
 
 // least-squares slope in C per minute of the last `count` samples of a ring
 static float ntcSlope( const float *ring, int head, int count ) {
@@ -618,7 +616,7 @@ static void ntcTest() {
         testRow( 2, WHITE, "off %s", testDur( el ) );
         if( worstCh >= 0 )
             testRow( 4, TEST_CYAN, "%s %+.3fC/min", channelName( worstCh ), worst );
-        testRow( 5, WHITE, "CT%6.2f HI%6.2f", (float)rawTempC[CH_TOWER], (float)rawTempC[CH_HOT_IN] );
+        testRow( 5, WHITE, "CT%6.2f HT%6.2f", (float)rawTempC[CH_TOWER], (float)rawTempC[CH_HOT_TANK] );
         testRow( 7, GREY, "NTC measure: skip" );
         testRow( 8, GREY, "the wait" );
         testSetProgress( count / (float)NTC_WINDOW * ( worstCh >= 0 && fabsf( worst ) < NTC_STEADY_C_PER_MIN ? 1.0f : 0.9f ) );
@@ -645,7 +643,7 @@ static void ntcTest() {
         while( !testStopReq && !ntcMeasureReq ) {
             testDriveOnly( -1 );
             testRow( 2, WHITE, "ref C%5.1f H%5.1f", ntcRefCold, ntcRefHot );
-            testRow( 5, WHITE, "CT%6.2f HI%6.2f", (float)rawTempC[CH_TOWER], (float)rawTempC[CH_HOT_IN] );
+            testRow( 5, WHITE, "CT%6.2f HT%6.2f", (float)rawTempC[CH_TOWER], (float)rawTempC[CH_HOT_TANK] );
             testRow( 6, WHITE, "CI%6.2f HO%6.2f", (float)rawTempC[CH_COLD_IN], (float)rawTempC[CH_HOT_OUT] );
             vTaskDelay( pdMS_TO_TICKS( 1000 ) );
         }

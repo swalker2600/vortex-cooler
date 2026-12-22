@@ -171,25 +171,27 @@ const int SWITCHER_CH[NUM_COOLERS] = { 0, 1, 2, 3, 4 }; // cooler C1-C5 -> switc
 //   Hot loop:  hot tank -> hot pump -> T4 -> Peltier hot blocks -> T5
 //              -> radiator 1 -> T6 -> radiator 2 -> T7 -> back into the hot tank
 //
-// T0 sits inside the tower. T3 is in the room air, for the ambient temperature.
-// The others are inline tees in the hose between two parts, so each one reads
+// T0 sits inside the tower and T3 inside the hot tank, so neither is in a tee:
+// they're the loops' references for the heat-leak test. The room temperature
+// comes from the reader's case sensor, see roomTempC(). The others are inline tees in the hose between two parts, so each one reads
 // the water flowing between them. 2026-12-21: rewired so the cold side (T0-T2)
 // is on 10k NTCs, the best match for the reader's 39k dividers near 0 C, and
-// the hot side (T4, T5, T7) on 100k; T3 and T6 are 10k. The short names are what the TFT and OLED show (two characters).
+// the hot side (T4, T5, T7) on 100k; T3 and T6 are 10k. T3 moved from the
+// room air to the hot tank the same day. The short names are what the TFT and OLED show (two characters).
 
 const int numChannels = 8;
 
 const int CH_TOWER = 0;    // T0 "CT" inside the cold tower, the control/PID input
 const int CH_COLD_OUT = 1; // T1 "CO" Peltier cold blocks -> top of the tower
 const int CH_COLD_IN = 2;  // T2 "CI" cold pump -> Peltier cold blocks
-const int CH_AMBIENT = 3;  // T3 "AM" room air (ambient), not in a loop
+const int CH_HOT_TANK = 3; // T3 "HT" inside the hot tank
 const int CH_HOT_IN = 4;   // T4 "HI" hot pump -> Peltier hot blocks
 const int CH_HOT_OUT = 5;  // T5 "HO" Peltier hot blocks -> radiator 1
 const int CH_RAD_MID = 6;  // T6 "RM" between radiator 1 and radiator 2
 const int CH_RAD_OUT = 7;  // T7 "RO" radiator 2 -> hot tank
 // Only T0 drives the control. safetyCheck() watches the tower, cold out, hot
-// out and radiator out. The ambient (T3) is used to correct the tee sensors
-// for heat leaking in from the room.
+// out and radiator out. The room temperature (roomTempC()) is used to correct
+// the tee sensors for heat leaking in from the room.
 
 // safetyCheck() turns every cooler off when a watched sensor reaches this.
 // It applies to all of them.
@@ -269,7 +271,7 @@ cypher table for the names:
 */
 
 SelectOptionInt channelOptions[] = {
-    { "All", -1 }, { "CT", 0 }, { "CO", 1 }, { "CI", 2 }, { "AM", 3 }, { "HI", 4 }, { "HO", 5 }, { "RM", 6 }, { "RO", 7 },
+    { "All", -1 }, { "CT", 0 }, { "CO", 1 }, { "CI", 2 }, { "HT", 3 }, { "HI", 4 }, { "HO", 5 }, { "RM", 6 }, { "RO", 7 },
 };
 
 SelectOptionInt engineOptions[] = {
@@ -429,27 +431,26 @@ const uint32_t TEMP_STALE_MS = 20000;
 // run gave 3.4 % and 5.1 %), with no fixed offset. The hot-side tees run close
 // to room temperature, so their error is tiny and they are left at 0.
 // Being 3 C off on the room temperature moves T4/T5 by only about 0.1-0.15 C.
-// The room temperature is T3 (ambient) when it has a reading, else the
-// reader's case sensor (AHT10) less its usual offset, else ROOM_TEMP_C.
+// The room temperature is the reader's case sensor (AHT10) less CASE_OFFSET_C,
+// else ROOM_TEMP_C.
 // Set a channel's k to 0 to see its raw reading.
 const float ROOM_TEMP_C = 22.0;
-// The reader's case sensor reads warm from the electronics in the case: 2.1 C
-// above T3 on 2026-12-21. The offset is relearned while both have readings.
+// The reader's case sensor reads warm from the electronics in the case. On
+// 2026-12-21 it read 24.3 C with a thermometer at 22.9 C inside the case and
+// 20.5 C in the room outside it.
+const float CASE_OFFSET_C = 3.8f;
 volatile float caseTempC = NAN;
 volatile uint32_t caseUpdatedMs = 0;
-float caseOffsetC = 2.1f;
 float roomTempC() {
-    if( std::isfinite( tempC[CH_AMBIENT] ) )
-        return tempC[CH_AMBIENT];
     if( std::isfinite( caseTempC ) && millis() - caseUpdatedMs < TEMP_STALE_MS )
-        return caseTempC - caseOffsetC;
+        return caseTempC - CASE_OFFSET_C;
     return ROOM_TEMP_C;
 }
 // 2026-12-21: all 0 while recalibrating after the sensors were changed and
 // rewired. The values measured for the old 10k sensors were cold in 0.033,
 // cold out 0.049 and radiator out 0.07.
 const float TEE_LEAK_K[numChannels] = {
-    0.0, 0.0, 0.0, 0.0, // T0 CT, T1 CO, T2 CI, T3 AM
+    0.0, 0.0, 0.0, 0.0, // T0 CT, T1 CO, T2 CI, T3 HT
     0.0, 0.0, 0.0, 0.0, // T4 HI, T5 HO, T6 RM, T7 RO
 };
 // The factors in use: TEE_LEAK_K unless the heat leak test (coolerTests.h)
@@ -690,12 +691,10 @@ bool pollReader( int reader ) {
 
     const uint32_t now = millis();
 
-    // the reader's case sensor, the room temperature's fallback (reader 0 only)
+    // the reader's case sensor gives the room temperature (reader 0 only)
     if( reader == 0 && doc["box_temp_c"].is<float>() ) {
         caseTempC = doc["box_temp_c"].as<float>();
         caseUpdatedMs = now;
-        if( std::isfinite( tempC[CH_AMBIENT] ) )
-            caseOffsetC += 0.01f * ( ( caseTempC - tempC[CH_AMBIENT] ) - caseOffsetC );
     }
 
     for( JsonObject c : doc["channels"].as<JsonArray>() ) {
@@ -2645,7 +2644,7 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       <rect class="part" x="890" y="320" width="100" height="150" rx="10"/>
       <text class="partLabel" x="940" y="345">Hot tank</text>
 
-      <!-- room air (T3) -->
+      <!-- room air (the reader's case sensor) -->
       <text class="partLabel" x="740" y="30" style="font-size:13px">Room</text>
 
       <!-- pumps -->
@@ -2737,7 +2736,7 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
           <div id="hotGraphs"></div>
         </div>
       </div>
-      <h2>Tower and room</h2>
+      <h2>Cold tower and hot tank</h2>
       <div class="group">
         <div id="towerGraph"></div>
         <div id="tankGraph"></div>
@@ -2756,7 +2755,7 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
     'T0 Cold tower',
     'T1 Cold out (Peltier \u2192 tower)',
     'T2 Cold in (pump \u2192 Peltier)',
-    'T3 Ambient (room)',
+    'T3 Hot tank',
     'T4 Hot in (pump \u2192 Peltier)',
     'T5 Hot out (Peltier \u2192 radiator 1)',
     'T6 Between radiators',
@@ -2862,10 +2861,12 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
   }
 
   // where each sensor is drawn: tee = dot on the pipe (or inside a part for
-  // T0, and T3 in the room air), tag = centre of the reading box
+  // T0 and T3, and the room air), tag = centre of the reading box. ch 8 is the
+  // room, the 9th value from /values.
   const sensors = [
     {ch: 0, loop: 'cold', tee: [100, 290], tag: [100, 230], inside: true},
-    {ch: 3, loop: 'room', tee: [740, 62],  tag: [740, 62],  inside: true},
+    {ch: 8, loop: 'room', tee: [740, 62],  tag: [740, 62],  inside: true},
+    {ch: 3, loop: 'hot',  tee: [940, 410], tag: [940, 410], inside: true},
     {ch: 6, loop: 'hot',  tee: [740, 490], tag: [740, 525]},
     {ch: 4, loop: 'hot',  tee: [600, 560], tag: [600, 525]},
     {ch: 2, loop: 'cold', tee: [330, 530], tag: [330, 495]},
@@ -2879,10 +2880,10 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
     const g = $('tags');
     if (!s.inside) svgEl('circle', {class: 'tee ' + s.loop, cx: s.tee[0], cy: s.tee[1], r: 8}, g);
     const t = svgEl('g', {class: 'tag ' + s.loop}, g);
-    svgEl('title', {}, t).textContent = names[s.ch];
+    svgEl('title', {}, t).textContent = s.ch < 8 ? names[s.ch] : 'Room (reader case sensor, corrected)';
     svgEl('rect', {x: s.tag[0] - 46, y: s.tag[1] - 15, width: 92, height: 30, rx: 6}, t);
     const id = svgEl('text', {class: 'id', x: s.tag[0] - 30, y: s.tag[1] + 1}, t);
-    id.textContent = 'T' + s.ch;
+    id.textContent = s.ch < 8 ? 'T' + s.ch : 'AM';
     tagText[s.ch] = svgEl('text', {x: s.tag[0] + 12, y: s.tag[1] + 1}, t);
     tagText[s.ch].textContent = '--';
     tagGroup[s.ch] = t;
@@ -2922,10 +2923,11 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       `<span>Peltier hot rise (T5\u2212T4): <b>${fmtDelta(t[5], t[4])}</b></span>` +
       `<span>Peltier cold drop (T2\u2212T1): <b>${fmtDelta(t[2], t[1])}</b></span>` +
       `<span>Radiators remove (T5\u2212T7): <b>${fmtDelta(t[5], t[7])}</b></span>` +
-      `<span>Room \u2212 cold tower (T3\u2212T0): <b>${fmtDelta(t[3], t[0])}</b></span>` +
-      `<span>Radiator out \u2212 room (T7\u2212T3): <b>${fmtDelta(t[7], t[3])}</b></span>` +
+      `<span>Room \u2212 cold tower (AM\u2212T0): <b>${fmtDelta(t[8], t[0])}</b></span>` +
+      `<span>Radiator out \u2212 room (T7\u2212AM): <b>${fmtDelta(t[7], t[8])}</b></span>` +
+      `<span>Hot tank \u2212 cold tower (T3\u2212T0): <b>${fmtDelta(t[3], t[0])}</b></span>` +
       `<span>Cold tower slope: <b>${fmtSlope(lastSlopes[0])}</b></span>` +
-      `<span>Room slope: <b>${fmtSlope(lastSlopes[3])}</b></span>`;
+      `<span>Hot tank slope: <b>${fmtSlope(lastSlopes[3])}</b></span>`;
   }
 
   async function updateFans() {
@@ -3451,6 +3453,9 @@ static void handleValues() {
         }
     }
 
+    // the room temperature, for the diagram
+    json += ',';
+    json += String( roomTempC(), 2 );
     json += ']';
 
     // rlog.printf("json len %d\n",json.length());
@@ -6235,6 +6240,11 @@ tee heat-leak correction whenever it has a reading. The web page shows it as
 room minus tower and radiator out minus room differences.
 
 Dec 21, 2026 (sensors)
+
+T3 moved from the room air into the hot tank, so the hot loop has a tee-free
+reference like the tower's. The room temperature is now the reader's case
+sensor (AHT10) less CASE_OFFSET_C (3.8 C), shown as "AM" on the web page's
+diagram (the 9th value of /values).
 
 The thermistors were rewired: T0 cold tower, T1 cold out, T2 cold in, T3
 ambient, T4 hot in, T5 hot out, T6 between the radiators, T7 radiator out.
