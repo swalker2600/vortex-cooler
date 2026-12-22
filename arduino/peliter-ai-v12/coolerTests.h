@@ -522,12 +522,20 @@ static void leakTest() {
             if( gap < LK_END_GAP_C )
                 break;
         }
-        testRow( 4, TEST_CYAN, "CI-CT %.3f CO-CT %.3f", calTempC[CH_COLD_IN] - calTempC[CH_TOWER], calTempC[CH_COLD_OUT] - calTempC[CH_TOWER] );
+        // live: each tee's offset from its loop's reference
+        testRow( 4, TEST_CYAN, "room %5.2f CT %5.2f", room, (float)calTempC[CH_TOWER] );
+        testRow( 5, TEST_CYAN, "CO-CT %+6.3f", calTempC[CH_COLD_OUT] - calTempC[CH_TOWER] );
+        testRow( 6, TEST_CYAN, "CI-CT %+6.3f", calTempC[CH_COLD_IN] - calTempC[CH_TOWER] );
+        testRow( 7, TEST_CYAN, "HI-HT %+6.3f", calTempC[CH_HOT_IN] - calTempC[CH_HOT_TANK] );
+        testRow( 8, TEST_CYAN, "HO-HT %+6.3f", calTempC[CH_HOT_OUT] - calTempC[CH_HOT_TANK] );
+        testRow( 9, TEST_CYAN, "RO-HT %+6.3f", calTempC[CH_RAD_OUT] - calTempC[CH_HOT_TANK] );
         testWait( LK_POLL_MS );
     }
 
     // 3: fit and apply
-    int row = 5, applied = 0;
+    // six fitted channels: rows 4-9, the summary goes on row 2
+    testClearRows( 4 );
+    int row = 4, applied = 0;
     rlog.println( "Heat leak test results:" );
     for( int i = 0; i < numChannels && row < TEST_ROWS; i++ ) {
         if( LK_REF[i] < 0 )
@@ -554,7 +562,7 @@ static void leakTest() {
     }
     if( applied )
         saveCalibration();
-    testRow( 4, TEST_YELLOW, "%d applied, saved", applied );
+    testRow( 2, TEST_YELLOW, "%d applied, saved", applied );
 }
 
 // ---------------------------------------------------------------- NTC calibration
