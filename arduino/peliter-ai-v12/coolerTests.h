@@ -12,7 +12,7 @@
 //                 About 3.5 h.
 //
 //  Heat leak test Measures each tee sensor's heat-leak factor (leakK[]). Pulls
-//                 the cold loop down to LK_START_C, turns the Peltiers off and
+//                 the cold loop down to the setpoint, turns the Peltiers off and
 //                 logs while the loops drift back to room temperature with the
 //                 pumps running. A sensor reads water + k * (room - water), so
 //                 fitting (reading - water) against (room - water) gives k.
@@ -436,7 +436,6 @@ static void peltierTest() {
 
 // ---------------------------------------------------------------- heat leak test
 
-const float LK_START_C = -3.0f; // pull the cold loop down to here first
 const uint32_t LK_PULL_MAX_MS = 6UL * 3600 * 1000;
 const uint32_t LK_DRIFT_MAX_MS = 10UL * 3600 * 1000;
 const float LK_END_GAP_C = 2.0f; // stop once the cold loop is this close to the room
@@ -458,7 +457,8 @@ static void leakTest() {
     if( !any )
         for( int i = 0; i < NUM_COOLERS; i++ )
             on[i] = true;
-    const float target = max( LK_START_C, (float)setPointM + 0.5f );
+    // the user's setpoint, but never within 0.5 C of the coolant's freezing point
+    const float target = max( (float)setPointT, (float)setPointM + 0.5f );
     const float tStart = tempC[CH_TOWER];
     const uint32_t p0 = millis();
     testRow( 1, WHITE, "pulling down" );
