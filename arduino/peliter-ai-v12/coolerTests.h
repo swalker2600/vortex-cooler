@@ -22,10 +22,12 @@
 //                 0 by default) and T3 itself isn't fitted. Several hours.
 //
 //  NTC cal        One-point calibration of every thermistor against a
-//                 thermometer. With the system off long enough to settle, read
-//                 the thermometer in the cold and hot tanks, enter them as
-//                 "Cold ref" and "Hot ref" and run it. It averages a minute of
-//                 readings and works out each sensor's R25 correction
+//                 thermometer. "NTC cal" turns the Peltiers off and waits for
+//                 every sensor to settle (under NTC_STEADY_C_PER_MIN over
+//                 NTC_WINDOW). Then read the thermometer in the cold and hot
+//                 tanks, enter them as "Cold ref" and "Hot ref", and press
+//                 "NTC measure" (which also skips the wait). It averages a
+//                 minute of readings and works out each sensor's R25 correction
 //                 (ntcLnF[]): T0, T4, T5 against the cold reference, T3, T6, T7
 //                 against the hot one, and T1, T2 (no reference) take the
 //                 average of the others.
@@ -556,14 +558,101 @@ static void leakTest() {
 
 // ---------------------------------------------------------------- NTC calibration
 
-float ntcRefCold = 20.0f; // thermometer in the cold tank, entered in the menu
-float ntcRefHot = 20.0f;  // thermometer in the hot tank
+float ntcRefCold = 20.0f;            // thermometer in the cold tank, entered in the menu
+float ntcRefHot = 20.0f;             // thermometer in the hot tank
+volatile bool ntcMeasureReq = false; // "NTC measure" pressed
 const uint32_t NTC_AVG_MS = 60UL * 1000;
-const float NTC_STEADY_C_PER_MIN = 0.05f;
+const float NTC_STEADY_C_PER_MIN = 0.02f; // settled: every sensor moving less than this
+const int NTC_WINDOW = 60;                // samples in the settling slope, every NTC_SAMPLE_MS
+const uint32_t NTC_SAMPLE_MS = 10000;     // so the slope is over 10 minutes
+const uint32_t NTC_SETTLE_MAX_MS = 4UL * 3600 * 1000;
 // 1 = cold tank reference, 2 = hot tank, 0 = none (takes the average)
 static const uint8_t NTC_GROUP[numChannels] = { 1, 0, 0, 2, 1, 1, 2, 2 };
 
+// least-squares slope in C per minute of the last `count` samples of a ring
+static float ntcSlope( const float *ring, int head, int count ) {
+    double sx = 0, sy = 0, sxx = 0, sxy = 0;
+    int n = 0;
+    for( int j = 0; j < count; j++ ) {
+        const float y = ring[( head - count + j + NTC_WINDOW ) % NTC_WINDOW];
+        if( !isfinite( y ) )
+            continue;
+        const double x = j * ( NTC_SAMPLE_MS / 60000.0 );
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+        n++;
+    }
+    const double den = n * sxx - sx * sx;
+    return n >= 6 && den > 0 ? (float)( ( n * sxy - sx * sy ) / den ) : NAN;
+}
+
 static void ntcTest() {
+    // 1: Peltiers off, wait for every sensor to settle
+    static float ring[numChannels][NTC_WINDOW];
+    int head = 0, count = 0;
+    const uint32_t s0 = millis();
+    ntcMeasureReq = false;
+    testRow( 1, WHITE, "Peltiers off, settle" );
+    while( !testStopReq && !ntcMeasureReq ) {
+        testDriveOnly( -1 );
+        for( int i = 0; i < numChannels; i++ )
+            ring[i][head] = rawTempC[i];
+        head = ( head + 1 ) % NTC_WINDOW;
+        count = min( count + 1, NTC_WINDOW );
+        float worst = 0;
+        int worstCh = -1;
+        for( int i = 0; i < numChannels; i++ ) {
+            const float sl = ntcSlope( ring[i], head, count );
+            if( isfinite( sl ) && fabsf( sl ) >= fabsf( worst ) ) {
+                worst = sl;
+                worstCh = i;
+            }
+        }
+        const uint32_t el = millis() - s0;
+        testRow( 2, WHITE, "off %s", testDur( el ) );
+        if( worstCh >= 0 )
+            testRow( 4, TEST_CYAN, "%s %+.3fC/min", channelName( worstCh ), worst );
+        testRow( 5, WHITE, "CT%6.2f HI%6.2f", (float)rawTempC[CH_TOWER], (float)rawTempC[CH_HOT_IN] );
+        testRow( 7, GREY, "NTC measure: skip" );
+        testRow( 8, GREY, "the wait" );
+        testSetProgress( count / (float)NTC_WINDOW * ( worstCh >= 0 && fabsf( worst ) < NTC_STEADY_C_PER_MIN ? 1.0f : 0.9f ) );
+        if( count == NTC_WINDOW && worstCh >= 0 && fabsf( worst ) < NTC_STEADY_C_PER_MIN )
+            break;
+        if( el > NTC_SETTLE_MAX_MS ) {
+            testRow( 4, TEST_ORANGE, "not settled in %s", testDur( NTC_SETTLE_MAX_MS ) );
+            break;
+        }
+        for( uint32_t w = 0; w < NTC_SAMPLE_MS && !testStopReq && !ntcMeasureReq; w += 200 )
+            vTaskDelay( pdMS_TO_TICKS( 200 ) );
+    }
+    if( testStopReq ) {
+        testRow( 4, TEST_ORANGE, "stopped, not applied" );
+        return;
+    }
+
+    // 2: wait for the thermometer readings, unless "NTC measure" was already pressed
+    if( !ntcMeasureReq ) {
+        testSetProgress( -1 );
+        testRow( 1, GREEN, "settled" );
+        testRow( 7, TEST_YELLOW, "set Cold & Hot ref," );
+        testRow( 8, TEST_YELLOW, "press NTC measure" );
+        while( !testStopReq && !ntcMeasureReq ) {
+            testDriveOnly( -1 );
+            testRow( 2, WHITE, "ref C%5.1f H%5.1f", ntcRefCold, ntcRefHot );
+            testRow( 5, WHITE, "CT%6.2f HI%6.2f", (float)rawTempC[CH_TOWER], (float)rawTempC[CH_HOT_IN] );
+            testRow( 6, WHITE, "CI%6.2f HO%6.2f", (float)rawTempC[CH_COLD_IN], (float)rawTempC[CH_HOT_OUT] );
+            vTaskDelay( pdMS_TO_TICKS( 1000 ) );
+        }
+        if( testStopReq ) {
+            testRow( 4, TEST_ORANGE, "stopped, not applied" );
+            return;
+        }
+    }
+    testClearRows( 4 );
+
+    // 3: average a minute and apply
     double sum[numChannels] = {}, first[numChannels] = {}, last[numChannels] = {};
     int n[numChannels] = {}, nf[numChannels] = {}, nl[numChannels] = {};
     const uint32_t t0 = millis();
@@ -698,10 +787,24 @@ void startPeltierTest() { startTest( TEST_PELTIER ); }
 void startLeakTest() { startTest( TEST_LEAK ); }
 void startNtcTest() { startTest( TEST_NTC ); }
 
+// take the NTC readings now: after the settling wait, or instead of it
+void ntcMeasure() {
+    if( testRunning && testKind == TEST_NTC ) {
+        ntcMeasureReq = true;
+        testScreenClear = true;
+        testScreen = true;
+    } else {
+        popUp( "Start NTC cal first:\nit turns the Peltiers\noff and waits for\nthe loops to settle.", false );
+    }
+}
+
 void stopTest() {
     if( testRunning ) {
         testStopReq = true;
         testRow( 1, TEST_ORANGE, "stopping..." );
+        testScreen = true;
+    } else {
+        popUp( "No test is running.", false );
     }
 }
 
@@ -750,6 +853,7 @@ GEMSpinner ntcRefHotSpinner( ntcRefBounds );
 GEMItem menuItemNtcRefCold( "Cold ref:", ntcRefCold, ntcRefColdSpinner );
 GEMItem menuItemNtcRefHot( "Hot ref:", ntcRefHot, ntcRefHotSpinner );
 GEMItem menuItemNtcTest( "NTC cal", startNtcTest );
+GEMItem menuItemNtcMeasure( "NTC measure", ntcMeasure );
 GEMItem menuItemStopTest( "Stop test", stopTest );
 GEMItem menuItemShowTest( "Show test", showTestScreen );
 GEMItem menuItemHideTest( "Hide test", hideTestScreen );
@@ -762,9 +866,10 @@ void setupTestMenu() {
     menuPageTests.setParentMenuPage( menuPageMain );
     menuPageTests.addMenuItem( menuItemPeltierTest );
     menuPageTests.addMenuItem( menuItemLeakTest );
+    menuPageTests.addMenuItem( menuItemNtcTest );
     menuPageTests.addMenuItem( menuItemNtcRefCold );
     menuPageTests.addMenuItem( menuItemNtcRefHot );
-    menuPageTests.addMenuItem( menuItemNtcTest );
+    menuPageTests.addMenuItem( menuItemNtcMeasure );
     menuPageTests.addMenuItem( menuItemStopTest );
     menuPageTests.addMenuItem( menuItemShowTest );
     menuPageTests.addMenuItem( menuItemHideTest );
