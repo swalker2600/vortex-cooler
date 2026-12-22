@@ -429,9 +429,22 @@ const uint32_t TEMP_STALE_MS = 20000;
 // run gave 3.4 % and 5.1 %), with no fixed offset. The hot-side tees run close
 // to room temperature, so their error is tiny and they are left at 0.
 // Being 3 C off on the room temperature moves T4/T5 by only about 0.1-0.15 C.
-// The room temperature is T3 (ambient) when it has a reading, else ROOM_TEMP_C.
+// The room temperature is T3 (ambient) when it has a reading, else the
+// reader's case sensor (AHT10) less its usual offset, else ROOM_TEMP_C.
 // Set a channel's k to 0 to see its raw reading.
 const float ROOM_TEMP_C = 22.0;
+// The reader's case sensor reads warm from the electronics in the case: 2.1 C
+// above T3 on 2026-12-21. The offset is relearned while both have readings.
+volatile float caseTempC = NAN;
+volatile uint32_t caseUpdatedMs = 0;
+float caseOffsetC = 2.1f;
+float roomTempC() {
+    if( std::isfinite( tempC[CH_AMBIENT] ) )
+        return tempC[CH_AMBIENT];
+    if( std::isfinite( caseTempC ) && millis() - caseUpdatedMs < TEMP_STALE_MS )
+        return caseTempC - caseOffsetC;
+    return ROOM_TEMP_C;
+}
 // 2026-12-21: all 0 while recalibrating after the sensors were changed and
 // rewired. The values measured for the old 10k sensors were cold in 0.033,
 // cold out 0.049 and radiator out 0.07.
@@ -657,6 +670,7 @@ bool pollReader( int reader ) {
     filter["channels"][0]["temp_c"] = true;
     filter["channels"][0]["status"] = true;
     filter["channels"][0]["age_ms"] = true;
+    filter["box_temp_c"] = true;
 
     StaticJsonDocument<1500> doc; // 2x bigger than expected size
     DeserializationError err = deserializeJson( doc, body, DeserializationOption::Filter( filter ) );
@@ -676,6 +690,14 @@ bool pollReader( int reader ) {
 
     const uint32_t now = millis();
 
+    // the reader's case sensor, the room temperature's fallback (reader 0 only)
+    if( reader == 0 && doc["box_temp_c"].is<float>() ) {
+        caseTempC = doc["box_temp_c"].as<float>();
+        caseUpdatedMs = now;
+        if( std::isfinite( tempC[CH_AMBIENT] ) )
+            caseOffsetC += 0.01f * ( ( caseTempC - tempC[CH_AMBIENT] ) - caseOffsetC );
+    }
+
     for( JsonObject c : doc["channels"].as<JsonArray>() ) {
         const int ch = c["ch"] | -1;
         const char *status = c["status"] | "";
@@ -692,7 +714,7 @@ bool pollReader( int reader ) {
                 rawTempC[i] = raw;
                 calTempC[i] = cal;
                 const float k = leakK[i];
-                const float room = std::isfinite( tempC[CH_AMBIENT] ) ? tempC[CH_AMBIENT] : ROOM_TEMP_C;
+                const float room = roomTempC();
                 const float t = ( cal - k * room ) / ( 1.0f - k );
                 tempC[i] = t;
                 lastGoodTempC[i] = t;
