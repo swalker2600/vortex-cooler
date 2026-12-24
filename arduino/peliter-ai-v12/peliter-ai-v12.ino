@@ -77,7 +77,9 @@ PsramCanvas16 canvasHTML( 240, 240 );
 
 // Static IP. Set USE_STATIC_IP to 0 for DHCP.
 // Project address plan (192.168.8.x): main controller .50, thermistor reader .51,
-// pwm-switcher .52, fan controller .53, power meter .54, supply regulator .55.
+// pwm-switcher .52, fan controller .53, power meter .54, supply regulator .55,
+// buck-switcher .56. Since 2026-12-24 the buck-switcher replaces both the
+// pwm-switcher and the regulator.
 #define USE_STATIC_IP 1
 IPAddress STATIC_IP( 192, 168, 8, 50 );
 IPAddress STATIC_GATEWAY( 192, 168, 8, 1 );
@@ -125,7 +127,10 @@ FIXME: old outdated list.  We no longer use 10 x NTC temp sensors
 // SWITCHER_CH says which switcher channel drives each cooler, so add/remove
 // entries there to match.
 const int NUM_COOLERS = 5;
-const int SWITCHER_CH[NUM_COOLERS] = { 0, 1, 2, 3, 4 }; // cooler C1-C5 -> switcher CH0-CH4
+// buck-switcher channels count from 1 (pwm-switcher's from 0): cooler C1-C5 ->
+// CH1-CH5. CH6 is spare and is always sent 0 (SWITCHER_SPARE_CH).
+const int SWITCHER_CH[NUM_COOLERS] = { 1, 2, 3, 4, 5 };
+const int SWITCHER_SPARE_CH[] = { 6 };
 
 // I used two displays, one for the gem menu GUI (sh1106) and one for
 // the graphs (color TFT ST7789)
@@ -955,7 +960,10 @@ void setupPowerTask() {
 // coolers off by itself if this controller crashes or the Wi-Fi drops. The
 // controller can't turn anything off when it can't reach the switcher.
 
-const char *SWITCHER_HOST = "192.168.8.52";
+// buck-switcher (https://github.com/swalker2600/buck-switcher): the same API
+// as pwm-switcher, but each output is smooth DC at about duty x supply, so the
+// duty sets the Peltier voltage and the regulator isn't needed.
+const char *SWITCHER_HOST = "192.168.8.56";
 
 // resend the settings at least this often, as a keepalive for the switcher's failsafe
 const uint32_t SWITCHER_REFRESH_MS = 2000;
@@ -1003,6 +1011,11 @@ bool sendSwitcher( const float *duty ) {
     for( int i = 0; i < NUM_COOLERS; i++ ) {
         char part[20];
         snprintf( part, sizeof( part ), "%sd%d=%.2f", i ? "&" : "", SWITCHER_CH[i], duty[i] );
+        url += part;
+    }
+    for( const int ch : SWITCHER_SPARE_CH ) {
+        char part[20];
+        snprintf( part, sizeof( part ), "&d%d=0", ch );
         url += part;
     }
 
@@ -1193,7 +1206,9 @@ void notifySwitchTask() {
 // the regulator has. There are no popups or faults for it, only log lines.
 // Leave VREG_HOST "" to turn it off.
 
-const char *VREG_HOST = "192.168.8.55";
+// "" since 2026-12-24: the buck-switcher sets the voltage with its duty.
+// The vreg-modbus bridge was "192.168.8.55".
+const char *VREG_HOST = "";
 
 const uint32_t VREG_POLL_MS = 2000;
 const uint16_t VREG_TIMEOUT_MS = 1500; // short: the task only waits on itself
@@ -6252,6 +6267,14 @@ leaves the coolers alone. It replaces the fixed 22 C room temperature in the
 tee heat-leak correction whenever it has a reading. The web page shows it as
 "T1 Ambient (room)" in the diagram and the "Tower and room" graphs, with the
 room minus tower and radiator out minus room differences.
+
+Dec 24, 2026
+
+The coolers are on the buck-switcher (.56): six low-side buck channels, each a
+smooth DC output at about duty x supply, in place of the pwm-switcher (.52)
+and the supply regulator (.55). Its channels count from 1, so the coolers are
+CH1-CH5, and CH6 is sent 0 every time. VREG_HOST is "", which turns the
+regulator code (auto voltage, voltage control) off; it stays in for now.
 
 Dec 21, 2026 (sensors)
 
