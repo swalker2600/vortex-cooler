@@ -4382,8 +4382,11 @@ void pollInputs() {
 
     // the "Adjust cal" screen (coolerTests.h) takes the knob and all buttons
     if( adjustActive && !popupActive ) {
-        int32_t d = encoder.detents();
-        encoder.setDetents( 0 );
+        // Take off whole detents only. Zeroing the count here threw away the
+        // partial detent on every pass, so slow turns never added up to a step.
+        const int32_t d = encoder.detents();
+        if( d )
+            encoder.setTicks( encoder.ticks() - d * 4 ); // 4 ticks per detent
         const bool a = encoder.takeButtonAPressed();
         const bool b = encoder.takeButtonBPressed();
         const bool c = encoder.takeButtonCPressed();
