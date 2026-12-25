@@ -16,6 +16,8 @@
 //                 logs while the loops drift back to room temperature with the
 //                 pumps running. A sensor reads water + k * (room - water), so
 //                 fitting (reading - water) against (room - water) gives k.
+//                 The radiator fans are turned off for the drift (and put back
+//                 after it), so the hot loop cools slowly enough to fit too.
 //                 The cold-loop tees (cold in, cold out) are fitted against the
 //                 tower and the hot-loop tees against the hot tank (T3), which
 //                 have no tees. The room is roomTempC(). Several hours.
@@ -230,11 +232,97 @@ static float testWatts() { return powerUpdatedMs && millis() - powerUpdatedMs < 
 
 // ---------------------------------------------------------------- saved calibration
 
+// ---------------------------------------------------------------- radiator fans
+
+// The heat leak test turns the radiator fans off for its drift phase, with
+// POST http://<fan controller>/set fan=N&duty=D. The fan controller saves the
+// duty, so the user's duties are kept in Preferences ("fanHeld") until they're
+// back: if the controller restarts mid-test, fanTask() puts them back.
+static int16_t lkFanHeld[NUM_FANS];
+static volatile bool lkFansHeld = false;
+
+static bool fanSet( int fan, int duty ) {
+    HTTPClient http;
+    http.setConnectTimeout( 2000 );
+    http.setTimeout( 2000 );
+    if( !http.begin( String( "http://" ) + FAN_HOST + "/set" ) )
+        return false;
+    http.addHeader( "Content-Type", "application/x-www-form-urlencoded" );
+    const int code = http.POST( "fan=" + String( fan ) + "&duty=" + String( duty ) );
+    http.end();
+    return code == HTTP_CODE_OK;
+}
+
+static bool fanSetRetry( int fan, int duty ) {
+    for( int tries = 0; tries < 4; tries++ ) {
+        if( fanSet( fan, duty ) )
+            return true;
+        vTaskDelay( pdMS_TO_TICKS( 500 ) );
+    }
+    return false;
+}
+
+static bool lkFansOff() {
+    if( FAN_HOST[0] == '\0' || fanUpdatedMs == 0 || millis() - fanUpdatedMs > 15000 ) {
+        rlog.println( "Heat leak test: no fan readings, leaving the fans alone" );
+        return false;
+    }
+    for( int i = 0; i < NUM_FANS; i++ ) {
+        lkFanHeld[i] = fanDuty[i];
+        if( lkFanHeld[i] < 0 ) {
+            rlog.println( "Heat leak test: a fan's duty is unknown, leaving the fans alone" );
+            return false;
+        }
+    }
+    if( prefs.begin( "vortexcal", false ) ) {
+        prefs.putBytes( "fanHeld", lkFanHeld, sizeof( lkFanHeld ) );
+        prefs.end();
+    }
+    lkFansHeld = true;
+    bool ok = true;
+    for( int i = 0; i < NUM_FANS; i++ )
+        ok &= fanSetRetry( i, 0 );
+    rlog.printf( "Heat leak test: radiator fans off (were %d %d %d %d %%)%s\n", lkFanHeld[0], lkFanHeld[1], lkFanHeld[2], lkFanHeld[3],
+                 ok ? "" : ", but a fan didn't answer" );
+    return ok;
+}
+
+static bool lkFansRestore() {
+    if( !lkFansHeld )
+        return true;
+    bool ok = true;
+    for( int i = 0; i < NUM_FANS; i++ )
+        ok &= fanSetRetry( i, lkFanHeld[i] );
+    if( !ok ) {
+        rlog.println( "Heat leak test: couldn't put the fans back, will keep trying" );
+        return false;
+    }
+    if( prefs.begin( "vortexcal", false ) ) {
+        prefs.remove( "fanHeld" );
+        prefs.end();
+    }
+    lkFansHeld = false;
+    rlog.printf( "Heat leak test: radiator fans back to %d %d %d %d %%\n", lkFanHeld[0], lkFanHeld[1], lkFanHeld[2], lkFanHeld[3] );
+    return true;
+}
+
+// fanTask() calls this after each good poll: puts the fans back if a test left
+// them off (a restart mid-test, or a failed restore)
+void testFanRestoreService() {
+    if( lkFansHeld && !testRunning )
+        lkFansRestore();
+}
+
 void loadCalibration() {
     for( int i = 0; i < numChannels; i++ )
         leakK[i] = TEE_LEAK_K[i];
     if( !prefs.begin( "vortexcal", true ) )
         return; // nothing saved yet
+    if( prefs.getBytesLength( "fanHeld" ) == sizeof( lkFanHeld ) ) {
+        prefs.getBytes( "fanHeld", lkFanHeld, sizeof( lkFanHeld ) );
+        lkFansHeld = true; // fanTask() puts them back
+        rlog.println( "calibration: a heat leak test left the fans off, putting them back" );
+    }
     for( int i = 0; i < numChannels; i++ ) {
         char key[12];
         snprintf( key, sizeof( key ), "leakK%d", i );
@@ -490,9 +578,10 @@ static void leakTest() {
         x.xmin = 1e9;
         x.xmax = -1e9;
     }
+    const bool fansOff = lkFansOff();
     const uint32_t d0 = millis();
     float gap0 = NAN;
-    testRow( 1, WHITE, "drifting, coolers off" );
+    testRow( 1, WHITE, fansOff ? "drift, fans off" : "drift, fans on" );
     while( !testStopReq && millis() - d0 < LK_DRIFT_MAX_MS ) {
         testDriveOnly( -1 );
         const float room = roomTempC();
@@ -534,6 +623,7 @@ static void leakTest() {
         testRow( 9, TEST_CYAN, "RO-HT %+6.3f", calTempC[CH_RAD_OUT] - calTempC[CH_HOT_TANK] );
         testWait( LK_POLL_MS );
     }
+    lkFansRestore();
 
     // 3: fit and apply
     // six fitted channels: rows 4-9, the summary goes on row 2

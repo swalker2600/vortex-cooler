@@ -824,6 +824,8 @@ bool pollFans() {
     return true;
 }
 
+void testFanRestoreService(); // coolerTests.h
+
 void fanTask( void *param ) {
     (void)param;
 
@@ -833,6 +835,7 @@ void fanTask( void *param ) {
                 if( fanFailCount >= 3 )
                     rlog.printf( "fans %s is back\n", FAN_HOST );
                 fanFailCount = 0;
+                testFanRestoreService();
             } else if( ++fanFailCount == 3 ) {
                 rlog.printf( "fans %s is not answering\n", FAN_HOST );
             }
