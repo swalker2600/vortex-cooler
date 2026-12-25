@@ -2930,6 +2930,11 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
   function fmtDelta(a, b) {
     return Number.isFinite(a) && Number.isFinite(b) ? (a - b).toFixed(1) + ' \u2103' : '--';
   }
+  // part as a percentage of total, '--' when total is too small to mean much
+  // (the same flow passes both radiators, so a temperature drop is a share of the heat)
+  function fmtShare(part, total) {
+    return Number.isFinite(part) && Number.isFinite(total) && total >= 0.2 ? Math.round(100 * part / total) + ' %' : '--';
+  }
   function renderLoopTemps(values) {
     lastTemps = values.map(v => (typeof v === 'number' ? v : NaN));
     sensors.forEach(s => {
@@ -2942,6 +2947,8 @@ static const char portalHtml[] PROGMEM = R"rawliteral(
       `<span>Peltier hot rise (T5\u2212T4): <b>${fmtDelta(t[5], t[4])}</b></span>` +
       `<span>Peltier cold drop (T2\u2212T1): <b>${fmtDelta(t[2], t[1])}</b></span>` +
       `<span>Radiators remove (T5\u2212T7): <b>${fmtDelta(t[5], t[7])}</b></span>` +
+      `<span title="Radiator 1's share of the heat the two radiators remove: (T5\u2212T6) / (T5\u2212T7)">Radiator 1 (T5\u2212T6): <b>${fmtDelta(t[5], t[6])}, ${fmtShare(t[5] - t[6], t[5] - t[7])}</b></span>` +
+      `<span title="Radiator 2's share of the heat the two radiators remove: (T6\u2212T7) / (T5\u2212T7)">Radiator 2 (T6\u2212T7): <b>${fmtDelta(t[6], t[7])}, ${fmtShare(t[6] - t[7], t[5] - t[7])}</b></span>` +
       `<span>Room \u2212 cold tower (AM\u2212T0): <b>${fmtDelta(t[8], t[0])}</b></span>` +
       `<span>Radiator out \u2212 room (T7\u2212AM): <b>${fmtDelta(t[7], t[8])}</b></span>` +
       `<span>Hot tank \u2212 cold tower (T3\u2212T0): <b>${fmtDelta(t[3], t[0])}</b></span>` +
