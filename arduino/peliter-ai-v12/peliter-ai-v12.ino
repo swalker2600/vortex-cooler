@@ -8,6 +8,7 @@ see the bottom of this file for design notes
 
 #include "health.h"
 #include <Arduino.h>
+#include <ArduinoOTA.h>
 #include <Wire.h>
 
 #include <Adafruit_GFX.h>
@@ -74,6 +75,11 @@ PsramCanvas16 canvasHTML( 240, 240 );
 // Wi-Fi network: WIFI_SSID and WIFI_PASSWORD live in secrets.h, which git
 // ignores. Copy secrets.h.example to secrets.h and fill them in.
 #include "secrets.h"
+
+// Updates over Wi-Fi: define OTA_PASSWORD in secrets.h, upload once over USB,
+// then pick this network port in the Arduino IDE. With updates on the portal
+// is also at http://vortex-cooler.local
+const char *HOSTNAME = "vortex-cooler";
 
 // Static IP. Set USE_STATIC_IP to 0 for DHCP.
 // Project address plan (192.168.8.x): main controller .50, thermistor reader .51,
@@ -578,6 +584,24 @@ float slopePerMin( int ch ) {
 // per-reader status for logging
 uint32_t readerFailCount[numReaders] = {};
 
+// True for the first few failures in a row, then for every 30th, so a board
+// that stays off doesn't fill the log.
+bool shouldLogFailure( uint32_t failCount ) {
+    if( failCount < 3 )
+        return true;
+
+    return failCount % 30 == 0;
+}
+
+// True when a reading taken at updatedMs (0 = never) is newer than maxAgeMs.
+bool isFresh( uint32_t updatedMs, uint32_t maxAgeMs ) {
+    if( updatedMs == 0 )
+        return false;
+
+    const uint32_t ageMs = millis() - updatedMs;
+    return ageMs < maxAgeMs;
+}
+
 // ==================================================
 // HTTP GET helper for the polling tasks
 // ==================================================
@@ -619,9 +643,14 @@ int httpGetRetry( const String &url, uint16_t timeoutMs, String &body, uint32_t 
 
         // any error that came back well inside the timeout (a refused or
         // dropped connection) is worth one more try; a timeout is not
-        const bool fastFail = code < 0 && millis() - tryStart < timeoutMs / 2;
-        if( !fastFail || attempt > 0 )
-            break;
+        if( code >= 0 )
+            break; // the board answered
+        if( attempt > 0 )
+            break; // this was already the retry
+
+        const uint32_t tryMs = millis() - tryStart;
+        if( tryMs >= timeoutMs / 2 )
+            break; // a timeout, not a quick failure
         retried = true;
     }
 
@@ -645,7 +674,7 @@ String httpErrorText( int code, uint32_t elapsedMs, uint16_t timeoutMs ) {
 bool pollReader( int reader ) {
     const uint32_t t0 = millis();
     // log the first few failures in a row, then every 30th
-    const bool logIt = readerFailCount[reader] < 3 || readerFailCount[reader] % 30 == 0;
+    const bool logIt = shouldLogFailure( readerFailCount[reader] );
 
     String url = String( "http://" ) + READER_HOSTS[reader] + "/api/temps";
     String body;
@@ -706,7 +735,15 @@ bool pollReader( int reader ) {
         const int ch = c["ch"] | -1;
         const char *status = c["status"] | "";
         const uint32_t age = c["age_ms"] | UINT32_MAX;
-        const bool ok = strcmp( status, "ok" ) == 0 && !c["temp_c"].isNull() && age < TEMP_STALE_MS;
+
+        // a usable reading has status "ok", a temperature, and is recent
+        bool ok = true;
+        if( strcmp( status, "ok" ) != 0 )
+            ok = false;
+        if( c["temp_c"].isNull() )
+            ok = false;
+        if( age >= TEMP_STALE_MS )
+            ok = false;
 
         for( int i = 0; i < numChannels; i++ ) {
             if( SENSOR_MAP[i].reader != reader || SENSOR_MAP[i].channel != ch )
@@ -724,14 +761,29 @@ bool pollReader( int reader ) {
                 lastGoodTempC[i] = t;
                 tempUpdatedMs[i] = now - age;
             } else {
-                snprintf( tempWhy[i], sizeof( tempWhy[i] ), "reader: %s, age %ld ms", status, age == UINT32_MAX ? -1L : (long)age );
+                long shownAge = (long)age;
+                if( age == UINT32_MAX )
+                    shownAge = -1; // the reader didn't send an age
+                snprintf( tempWhy[i], sizeof( tempWhy[i] ), "reader: %s, age %ld ms", status, shownAge );
+
                 // An ADC error is the reader restarting its ADC after a missed
                 // conversion, which clears within a scan or two. Ride through it on
                 // the last good reading, the same as a lost packet: remoteTempTask()
                 // still turns it into NAN once that reading is TEMP_STALE_MS old.
                 // An open or shorted thermistor is a real fault and goes NAN at once.
-                const bool transient = strcmp( status, "adc_error" ) == 0 || strcmp( status, "nodata" ) == 0;
-                if( !transient || tempUpdatedMs[i] == 0 || now - tempUpdatedMs[i] > TEMP_STALE_MS )
+                bool keepLastReading = false;
+                if( strcmp( status, "adc_error" ) == 0 )
+                    keepLastReading = true;
+                if( strcmp( status, "nodata" ) == 0 )
+                    keepLastReading = true;
+
+                // there has to be a last reading, and it can't be too old
+                if( tempUpdatedMs[i] == 0 )
+                    keepLastReading = false;
+                if( now - tempUpdatedMs[i] > TEMP_STALE_MS )
+                    keepLastReading = false;
+
+                if( !keepLastReading )
                     tempC[i] = NAN;
             }
         }
@@ -782,7 +834,7 @@ uint32_t fanFailCount = 0;
 
 // Fetch the fan controller's /status into fanRpm[] and fanDuty[].
 bool pollFans() {
-    const bool logIt = fanFailCount < 3 || fanFailCount % 30 == 0;
+    const bool logIt = shouldLogFailure( fanFailCount );
 
     String url = String( "http://" ) + FAN_HOST + "/status";
     String body;
@@ -881,7 +933,7 @@ char powerError[48] = "";
 
 // Fetch the power meter's /api/power into powerVolts, powerAmps and powerWatts.
 bool pollPower() {
-    const bool logIt = powerFailCount < 3 || powerFailCount % 30 == 0;
+    const bool logIt = shouldLogFailure( powerFailCount );
 
     String url = String( "http://" ) + POWER_HOST + "/api/power";
     String body;
@@ -1008,7 +1060,7 @@ uint32_t switcherFailCount = 0;
 // switcher reports back into dutySetting[] and powerSetting[] and returns true.
 bool sendSwitcher( const float *duty ) {
     // log the first few failures in a row, then every 30th
-    const bool logIt = switcherFailCount < 3 || switcherFailCount % 30 == 0;
+    const bool logIt = shouldLogFailure( switcherFailCount );
 
     String url = String( "http://" ) + SWITCHER_HOST + "/api/set?";
     for( int i = 0; i < NUM_COOLERS; i++ ) {
@@ -1104,10 +1156,17 @@ void switchTask( void *parameter ) {
 
         if( xSemaphoreTake( switchMutex, pdMS_TO_TICKS( 20 ) ) == pdTRUE ) {
             for( int i = 0; i < NUM_COOLERS; i++ ) {
-                if( !controlStarted || isDisabled( i ) )
-                    target[i] = 0.0f;
-                else
-                    target[i] = isfinite( curDutyPercent ) ? switcherDuty( constrain( curDutyPercent, 0.0f, 100.0f ) ) : 0.0f;
+                target[i] = 0.0f; // off, unless every check below passes
+
+                if( !controlStarted )
+                    continue;
+                if( isDisabled( i ) )
+                    continue;
+                if( !isfinite( curDutyPercent ) )
+                    continue;
+
+                const float duty = constrain( curDutyPercent, 0.0f, 100.0f );
+                target[i] = switcherDuty( duty );
             }
             xSemaphoreGive( switchMutex );
 
@@ -1287,10 +1346,7 @@ uint32_t vregNextTryMs = 0;    // millis() of the next poll while backing off
 const uint32_t VREG_ABSENT_MIN_MS = 60000;
 const uint32_t VREG_ABSENT_MAX_MS = 5 * 60 * 1000;
 
-bool vregFresh() {
-    const uint32_t updated = vregUpdatedMs;
-    return updated != 0 && millis() - updated < VREG_STALE_MS;
-}
+bool vregFresh() { return isFresh( vregUpdatedMs, VREG_STALE_MS ); }
 
 // Parse a /api/state or /api/set reply into the vreg* readings.
 bool vregParse( const String &body ) {
@@ -1444,9 +1500,17 @@ void vregTask( void *param ) {
         lastPollMs = now;
 
         // average the duty whether or not the regulator answers
-        const float duty = controlStarted && isfinite( curDutyPercent ) ? curDutyPercent : 0.0f;
+        float duty = 0.0f;
+        if( controlStarted )
+            duty = curDutyPercent;
+        if( !isfinite( duty ) )
+            duty = 0.0f;
+
         const float a = constrain( dt / VREG_DUTY_TAU_S, 0.0f, 1.0f );
-        vregDutyAvg = isfinite( vregDutyAvg ) ? vregDutyAvg + a * ( duty - vregDutyAvg ) : duty;
+        if( isfinite( vregDutyAvg ) )
+            vregDutyAvg = vregDutyAvg + a * ( duty - vregDutyAvg );
+        else
+            vregDutyAvg = duty; // first pass
 
         if( WiFi.status() != WL_CONNECTED )
             continue;
@@ -1457,7 +1521,7 @@ void vregTask( void *param ) {
         // answering, try it only every VREG_ABSENT_MIN_MS, doubling up to
         // VREG_ABSENT_MAX_MS, until it answers again.
         if( (int32_t)( now - vregNextTryMs ) >= 0 ) {
-            const bool logIt = vregFailCount < 3 || vregFailCount % 30 == 0;
+            const bool logIt = shouldLogFailure( vregFailCount );
             if( vregRequest( "/api/state", logIt ) ) {
                 if( vregFailCount >= 3 )
                     rlog.printf( "vreg %s is back\n", VREG_HOST );
@@ -1470,7 +1534,15 @@ void vregTask( void *param ) {
                 if( vregNoReply ) {
                     vregNoReplyCount++;
                     if( vregNoReplyCount >= 3 ) {
-                        const uint32_t backoff = min<uint32_t>( VREG_ABSENT_MIN_MS << min<uint32_t>( vregNoReplyCount - 3, 3 ), VREG_ABSENT_MAX_MS );
+                        // double the wait for each miss after the third, at most 3 times
+                        uint32_t doublings = vregNoReplyCount - 3;
+                        if( doublings > 3 )
+                            doublings = 3;
+
+                        uint32_t backoff = VREG_ABSENT_MIN_MS << doublings;
+                        if( backoff > VREG_ABSENT_MAX_MS )
+                            backoff = VREG_ABSENT_MAX_MS;
+
                         if( vregNoReplyCount == 3 )
                             rlog.printf( "vreg %s: no reply, trying again every %lus or more\n", VREG_HOST, (unsigned long)( backoff / 1000 ) );
                         vregNextTryMs = now + backoff;
@@ -1484,7 +1556,10 @@ void vregTask( void *param ) {
         // voltage control replaces the duty-based adjustment while it runs
         const char *vctlWhy = vctlIdleReason();
         if( vregVctl && vctlWhy != lastVctlReason ) {
-            rlog.printf( "vreg: voltage control %s%s\n", vctlWhy ? "waiting: " : "running", vctlWhy ? vctlWhy : "" );
+            if( vctlWhy )
+                rlog.printf( "vreg: voltage control waiting: %s\n", vctlWhy );
+            else
+                rlog.println( "vreg: voltage control running" );
             lastVctlReason = vctlWhy;
             notifySwitchTask(); // switch between plain PWM and 100 %
         } else if( !vregVctl && lastVctlReason == nullptr ) {
@@ -1505,7 +1580,10 @@ void vregTask( void *param ) {
                 vctlLowSinceMs = 0;
             } else if( target > vset ) {
                 vctlLowSinceMs = 0;
-                write = vctlLastWriteMs == 0 || now - vctlLastWriteMs >= VREG_VCTL_UP_MS;
+                if( vctlLastWriteMs == 0 )
+                    write = true; // nothing sent yet
+                if( now - vctlLastWriteMs >= VREG_VCTL_UP_MS )
+                    write = true;
             } else {
                 if( vctlLowSinceMs == 0 )
                     vctlLowSinceMs = now;
@@ -1553,10 +1631,14 @@ void vregTask( void *param ) {
 
         float target = isfinite( vregTargetV ) ? vregTargetV : vregVset;
         const char *step = nullptr; // set when this pass decides something
+        bool boosting = false;
+        bool raising = false;
+        bool lowering = false;
 
         if( err > VREG_BOOST_ERR_C && duty >= 99.0f ) {
             target += VREG_BOOST_V_PER_S * dt;
             step = "boost";
+            boosting = true;
             lastStepMs = now;
         } else if( now - lastStepMs >= VREG_STEP_MS ) {
             lastStepMs = now;
@@ -1564,9 +1646,11 @@ void vregTask( void *param ) {
             if( avg >= VREG_DUTY_HIGH && err > VREG_STEADY_ERR_C ) {
                 target += VREG_UP_STEP_V;
                 step = "raising";
+                raising = true;
             } else if( avg < VREG_DUTY_LOW && avg > VREG_DUTY_ACTIVE && err < VREG_STEADY_ERR_C ) {
                 target -= VREG_DOWN_STEP_V;
                 step = "lowering";
+                lowering = true;
             } else {
                 step = "holding";
             }
@@ -1576,23 +1660,31 @@ void vregTask( void *param ) {
         vregTargetV = target;
 
         if( step ) {
-            const bool up = step[0] == 'b' || step[0] == 'r';
-            if( up && target >= vmax )
+            snprintf( vregState, sizeof( vregState ), "%s", step );
+
+            const bool goingUp = boosting || raising;
+            if( goingUp && target >= vmax )
                 snprintf( vregState, sizeof( vregState ), "at max %.2f V", vmax );
-            else if( step[0] == 'l' && target <= VREG_V_MIN )
+            if( lowering && target <= VREG_V_MIN )
                 snprintf( vregState, sizeof( vregState ), "at min %.2f V", VREG_V_MIN );
-            else
-                snprintf( vregState, sizeof( vregState ), "%s", step );
         }
 
         // a boost moves the target every poll; send it at most every VREG_STEP_MS
-        const bool boostWait = step && step[0] == 'b' && now - autoLastWriteMs < VREG_STEP_MS;
+        bool boostWait = false;
+        if( boosting ) {
+            const uint32_t sinceWriteMs = now - autoLastWriteMs;
+            if( sinceWriteMs < VREG_STEP_MS )
+                boostWait = true;
+        }
+
         if( fabsf( target - vregVset ) >= 0.01f && !boostWait ) {
             char path[32];
             snprintf( path, sizeof( path ), "/api/set?v=%.2f", target );
             autoLastWriteMs = now;
-            if( vregRequest( path, true ) && ++vregWrites )
+            if( vregRequest( path, true ) ) {
+                vregWrites++;
                 rlog.printf( "vreg: %s to %.2f V (duty avg %.1f%%, tower %+.2f C from set point)\n", vregState, target, (float)vregDutyAvg, err );
+            }
         }
     }
 }
@@ -2041,10 +2133,15 @@ was Arduino was writing boot_app0.bin at 0xE000 and erasing 0xE000–0xFFFF
 even though my partition table didn't have a ota partition. Adding an
 otadata partition worked around it.
 
+Updates over Wi-Fi need two app slots, so on 2026-12-25 the 3 MB factory
+partition was split into app0 and app1, 1.5 MB each. Everything else stayed
+where it was, so the settings and saved graphs survive the change.
+
 # Name,     Type, SubType, Offset,   Size,      Flags
 nvs,        data, nvs,     0x9000,   0x5000,
 otadata,    data, ota,     0xE000,   0x2000,
-factory,    app,  factory, 0x10000,  0x300000,
+app0,       app,  ota_0,   0x10000,  0x180000,
+app1,       app,  ota_1,   0x190000, 0x180000,
 littlefs,   data, littlefs,0x310000, 0x4E0000,
 coredump,   data, coredump,0x7F0000, 0x10000,
 
@@ -3325,6 +3422,65 @@ void setupWebServerRoutes() {
     server.on( "/api/config", HTTP_POST, handlePostConfig );
 }
 
+// ==================================================
+// Updates over Wi-Fi
+// ==================================================
+//
+// Off unless secrets.h defines OTA_PASSWORD: without a password anyone on the
+// network could replace the firmware. The update runs inside
+// ArduinoOTA.handle(), so loop() stands still and safetyCheck() doesn't run.
+// That's why the coolers go off first. If the update fails, the old firmware
+// keeps running and the engine carries on.
+//
+// It starts and stops together with the web server, because the network path
+// watchdog can turn the radio off, and mDNS shouldn't be running then.
+#if defined( OTA_PASSWORD )
+constexpr uint16_t OTA_PORT = 3232;
+
+void otaBegin() {
+    static_assert( sizeof( OTA_PASSWORD ) > 1, "OTA_PASSWORD in secrets.h is empty" );
+    ArduinoOTA.setPort( OTA_PORT );
+    ArduinoOTA.setHostname( HOSTNAME );
+    ArduinoOTA.setPassword( OTA_PASSWORD );
+    ArduinoOTA.onStart( []() {
+        // handleControl() sets this again on its next run, so if the update
+        // fails the coolers come back by themselves.
+        controlStarted = false;
+        notifySwitchTask(); // send 0 % to every cooler now
+        rlog.println( "Update started, coolers off" );
+        popUp( "Updating...\ncoolers off", false );
+    } );
+    ArduinoOTA.onProgress( []( unsigned int done, unsigned int total ) {
+        static uint8_t shown = 255;
+        uint8_t pct = 0;
+        if( total > 0 )
+            pct = (uint8_t)( done * 100ULL / total );
+        if( pct / 10 == shown / 10 )
+            return; // drawing takes time, so only every 10 %
+        shown = pct;
+        char text[40];
+        snprintf( text, sizeof( text ), "Updating... %u%%\ncoolers off", pct );
+        popUp( text, false );
+    } );
+    ArduinoOTA.onEnd( []() {
+        rlog.println( "Update done, saving the graphs and restarting" );
+        popUp( "Update done\nrestarting", false );
+        storeGraphs( rbg, numChannels );
+    } );
+    ArduinoOTA.onError( []( ota_error_t e ) {
+        if( e == OTA_AUTH_ERROR ) {
+            // somebody tried without the right password, nothing was changed
+            rlog.println( "Update failed (wrong password)" );
+        } else {
+            rlog.printf( "Update failed (error %u)\n", (unsigned)e );
+            popUp( "Update failed", false );
+        }
+    } );
+    ArduinoOTA.begin(); // also starts mDNS
+    rlog.println( "Updates over Wi-Fi are on" );
+}
+#endif
+
 void serviceWiFiAndWebServer() {
     uint32_t now = millis();
 
@@ -3336,13 +3492,22 @@ void serviceWiFiAndWebServer() {
             rlog.println( "Web interface: http://" );
             rlog.println( WiFi.localIP() );
             netConnectedMs = now;
+#if defined( OTA_PASSWORD )
+            otaBegin();
+#endif
         }
 
         server.handleClient();
+#if defined( OTA_PASSWORD )
+        ArduinoOTA.handle();
+#endif
         checkNetworkPath( now );
     } else {
         if( httpServerStarted ) {
             server.stop();
+#if defined( OTA_PASSWORD )
+            ArduinoOTA.end();
+#endif
             httpServerStarted = false;
             rlog.println( "Wi-Fi disconnected; web server stopped." );
         }
@@ -3363,7 +3528,15 @@ void serviceWiFiAndWebServer() {
 // waits longer after each reconnect that didn't help.
 void checkNetworkPath( uint32_t now ) {
     const uint32_t lastOk = netLastOkMs;
-    const bool answeredSince = lastOk != 0 && (int32_t)( lastOk - netConnectedMs ) > 0;
+
+    // has a board answered since the last (re)connect?
+    bool answeredSince = false;
+    if( lastOk != 0 ) {
+        const int32_t afterConnectMs = (int32_t)( lastOk - netConnectedMs );
+        if( afterConnectMs > 0 )
+            answeredSince = true;
+    }
+
     if( answeredSince && netResetsInRow ) {
         rlog.printf( "Wi-Fi: boards answering again after %lu reset%s\n", (unsigned long)netResetsInRow, netResetsInRow == 1 ? "" : "s" );
         netResetsInRow = 0;
@@ -3371,7 +3544,17 @@ void checkNetworkPath( uint32_t now ) {
 
     // After a reset, wait longer each time (15, 30, 60 s .. 5 min), so a
     // network with every board switched off isn't reset every few seconds
-    const uint32_t wait = netResetsInRow == 0 ? NET_DEAD_MS : min<uint32_t>( NET_RECOVER_MS << min<uint32_t>( netResetsInRow - 1, 5 ), NET_MAX_WAIT_MS );
+    uint32_t wait = NET_DEAD_MS;
+    if( netResetsInRow > 0 ) {
+        uint32_t doublings = netResetsInRow - 1;
+        if( doublings > 5 )
+            doublings = 5;
+
+        wait = NET_RECOVER_MS << doublings;
+        if( wait > NET_MAX_WAIT_MS )
+            wait = NET_MAX_WAIT_MS;
+    }
+
     // judge from the later of the last reply and the last (re)connect
     // Another task can stamp netLastOkMs after the caller read millis(), so
     // `since` can be a little later than `now`. Count that as 0 elapsed, not
@@ -3392,6 +3575,9 @@ void checkNetworkPath( uint32_t now ) {
 
     if( httpServerStarted ) {
         server.stop();
+#if defined( OTA_PASSWORD )
+        ArduinoOTA.end();
+#endif
         httpServerStarted = false;
     }
     if( radioOff ) {
@@ -3490,6 +3676,36 @@ static void handleValues() {
     // rlog.println("handleValues end");
 }
 
+// A number for the JSON replies, or null when there's no good reading.
+static String jsonNumber( bool ok, float value, int digits ) {
+    if( !ok )
+        return "null";
+    if( !isfinite( value ) )
+        return "null";
+
+    return String( value, digits );
+}
+
+// The same for true / false.
+static const char *jsonBool( bool ok, bool value ) {
+    if( !ok )
+        return "null";
+    if( value )
+        return "true";
+
+    return "false";
+}
+
+// The same for whole numbers that are negative when unknown.
+static String jsonCount( bool ok, int32_t value ) {
+    if( !ok )
+        return "null";
+    if( value < 0 )
+        return "null";
+
+    return String( value );
+}
+
 // Fan speeds for the portal's diagram:
 // {"enabled":true,"ok":true,"age_ms":800,"fans":[{"rpm":1500,"duty":40},..]}
 // rpm and duty are null when unknown, ok is false when the reading is stale.
@@ -3497,11 +3713,8 @@ static void handleValues() {
 // {"enabled":true,"ok":true,"volts":12.05,"amps":20.12,"watts":242.4}
 // the readings are null when unknown or stale.
 static void handlePower() {
-    const uint32_t updated = powerUpdatedMs;
-    const bool ok = updated != 0 && millis() - updated < POWER_STALE_MS;
+    const bool ok = isFresh( powerUpdatedMs, POWER_STALE_MS );
     const float v = powerVolts, a = powerAmps, w = powerWatts;
-
-    auto num = []( bool ok, float x, int digits ) { return ( ok && isfinite( x ) ) ? String( x, digits ) : String( "null" ); };
 
     String json;
     json.reserve( 120 );
@@ -3509,9 +3722,9 @@ static void handlePower() {
     json += POWER_HOST[0] ? "true" : "false";
     json += ",\"ok\":";
     json += ok ? "true" : "false";
-    json += ",\"volts\":" + num( ok, v, 3 );
-    json += ",\"amps\":" + num( ok, a, 3 );
-    json += ",\"watts\":" + num( ok, w, 2 );
+    json += ",\"volts\":" + jsonNumber( ok, v, 3 );
+    json += ",\"amps\":" + jsonNumber( ok, a, 3 );
+    json += ",\"watts\":" + jsonNumber( ok, w, 2 );
     json += ",\"error\":\"";
     json += powerError;
     json += "\"}";
@@ -3526,8 +3739,6 @@ static void handlePower() {
 // the readings are null when unknown or stale.
 static void handleVreg() {
     const bool ok = vregFresh();
-
-    auto num = []( bool ok, float x, int digits ) { return ( ok && isfinite( x ) ) ? String( x, digits ) : String( "null" ); };
 
     String json;
     json.reserve( 360 );
@@ -3545,23 +3756,23 @@ static void handleVreg() {
     json += vregFlashWrites >= 0 ? String( vregFlashWrites ) : String( "null" );
     json += ",\"state\":\"";
     json += vregState;
-    json += "\",\"vset\":" + num( ok, vregVset, 2 );
-    json += ",\"iset\":" + num( ok, vregIset, 2 );
-    json += ",\"vout\":" + num( ok, vregVout, 2 );
-    json += ",\"iout\":" + num( ok, vregIout, 2 );
-    json += ",\"power\":" + num( ok, vregPower, 1 );
-    json += ",\"vin\":" + num( ok, vregVin, 2 );
-    json += ",\"temp\":" + num( ok, vregTemp, 1 );
+    json += "\",\"vset\":" + jsonNumber( ok, vregVset, 2 );
+    json += ",\"iset\":" + jsonNumber( ok, vregIset, 2 );
+    json += ",\"vout\":" + jsonNumber( ok, vregVout, 2 );
+    json += ",\"iout\":" + jsonNumber( ok, vregIout, 2 );
+    json += ",\"power\":" + jsonNumber( ok, vregPower, 1 );
+    json += ",\"vin\":" + jsonNumber( ok, vregVin, 2 );
+    json += ",\"temp\":" + jsonNumber( ok, vregTemp, 1 );
     json += ",\"output\":";
-    json += ok ? ( vregOutput ? "true" : "false" ) : "null";
+    json += jsonBool( ok, vregOutput );
     json += ",\"cc\":";
-    json += ok ? ( vregCC ? "true" : "false" ) : "null";
+    json += jsonBool( ok, vregCC );
     json += ",\"protect\":";
     json += ok ? String( (int)vregProtect ) : String( "null" );
     json += ",\"protect_text\":\"";
     json += ok ? vregProtectText : "";
-    json += "\",\"target_v\":" + num( true, vregTargetV, 2 );
-    json += ",\"duty_avg\":" + num( true, vregDutyAvg, 1 );
+    json += "\",\"target_v\":" + jsonNumber( true, vregTargetV, 2 );
+    json += ",\"duty_avg\":" + jsonNumber( true, vregDutyAvg, 1 );
     json += ",\"v_min\":" + String( VREG_V_MIN, 2 );
     json += ",\"v_max\":" + String( vregVMax, 2 );
     json += ",\"error\":\"";
@@ -3602,8 +3813,8 @@ static void handleHosts() {
 
 static void handleFans() {
     const uint32_t updated = fanUpdatedMs;
-    const uint32_t age = updated ? millis() - updated : UINT32_MAX;
-    const bool ok = updated != 0 && age < FAN_STALE_MS;
+    const uint32_t age = millis() - updated; // only used when updated isn't 0
+    const bool ok = isFresh( updated, FAN_STALE_MS );
 
     String json;
     json.reserve( 160 );
@@ -3621,9 +3832,9 @@ static void handleFans() {
         const int32_t rpm = fanRpm[i];
         const int16_t duty = fanDuty[i];
         json += "{\"rpm\":";
-        json += ( ok && rpm >= 0 ) ? String( rpm ) : String( "null" );
+        json += jsonCount( ok, rpm );
         json += ",\"duty\":";
-        json += ( ok && duty >= 0 ) ? String( duty ) : String( "null" );
+        json += jsonCount( ok, duty );
         json += '}';
     }
     json += "]}";
@@ -3711,7 +3922,11 @@ static void handlePostConfig() {
     }
 
     int requestedChannel = doc["curChannel"] | curChannel;
-    curChannel = ( requestedChannel >= -1 && requestedChannel < numChannels ) ? requestedChannel : -1;
+    if( requestedChannel < -1 )
+        requestedChannel = -1;
+    if( requestedChannel >= numChannels )
+        requestedChannel = -1;
+    curChannel = requestedChannel;
     graphAll = ( curChannel == -1 );
 
     JsonArrayConst disabled = doc["disableChan"].as<JsonArrayConst>();
@@ -4032,6 +4247,39 @@ static bool storeRead( const uint8_t *blob, size_t blobSize, size_t *offset, voi
 }
 
 /*
+ * Does a saved graph have the same dimensions as the live one?
+ */
+static bool savedGraphMatches( const struct graph_store_graph &saved, const struct rbufGraph *graph ) {
+    if( saved.maxScale != graph->maxScale )
+        return false;
+    if( saved.dataPoints != graph->dataPoints )
+        return false;
+
+    // the selected scale has to exist
+    if( saved.curScale < 0 )
+        return false;
+    if( saved.curScale >= saved.maxScale )
+        return false;
+
+    return true;
+}
+
+/*
+ * Is a saved ring buffer the same size as the live one, with its positions
+ * inside it?
+ */
+static bool savedBufferMatches( const struct graph_store_buffer &saved, const struct rbuf *rb ) {
+    if( saved.size != rb->size )
+        return false;
+    if( saved.head >= saved.size )
+        return false;
+    if( saved.count > saved.size )
+        return false;
+
+    return true;
+}
+
+/*
  * Load the saved snapshot into already-allocated graphs.
  * Saved graph dimensions and buffer sizes must match the supplied graphs.
  * LittleFS must already have been mounted with beginGraphStorage().
@@ -4052,8 +4300,15 @@ bool restoreGraphs( struct rbufGraph *rbg[], int num ) {
     size_t offset = 0;
     struct graph_store_header header;
 
-    bool ok = storeRead( blob, blobSize, &offset, &header, sizeof( header ) ) && header.magic == GRAPH_STORE_MAGIC && header.version == GRAPH_STORE_VERSION &&
-              header.graphCount == static_cast<uint32_t>( num );
+    bool ok = storeRead( blob, blobSize, &offset, &header, sizeof( header ) );
+    if( ok ) {
+        if( header.magic != GRAPH_STORE_MAGIC )
+            ok = false;
+        if( header.version != GRAPH_STORE_VERSION )
+            ok = false;
+        if( header.graphCount != static_cast<uint32_t>( num ) )
+            ok = false;
+    }
 
     /*
      * First pass: validate the entire blob and all dimensions before changing
@@ -4063,20 +4318,28 @@ bool restoreGraphs( struct rbufGraph *rbg[], int num ) {
         struct rbufGraph *graph = rbg[i];
         struct graph_store_graph graphRecord;
 
-        if( !storeGraphIsUsable( graph ) || !storeRead( blob, blobSize, &offset, &graphRecord, sizeof( graphRecord ) ) ||
-            graphRecord.maxScale != graph->maxScale || graphRecord.dataPoints != graph->dataPoints || graphRecord.curScale < 0 ||
-            graphRecord.curScale >= graphRecord.maxScale ) {
-            ok = false;
+        ok = storeGraphIsUsable( graph );
+        if( ok )
+            ok = storeRead( blob, blobSize, &offset, &graphRecord, sizeof( graphRecord ) );
+        if( ok )
+            ok = savedGraphMatches( graphRecord, graph );
+        if( !ok )
             break;
-        }
 
         for( int j = 0; j < graph->maxScale && ok; ++j ) {
             struct graph_store_buffer bufferRecord;
             size_t dataBytes;
 
-            if( !storeRead( blob, blobSize, &offset, &bufferRecord, sizeof( bufferRecord ) ) || bufferRecord.size != graph->rb[j]->size ||
-                bufferRecord.head >= bufferRecord.size || bufferRecord.count > bufferRecord.size || !storeBufferBytes( graph->rb[j]->size, &dataBytes ) ||
-                offset > blobSize || dataBytes > blobSize - offset ) {
+            ok = storeRead( blob, blobSize, &offset, &bufferRecord, sizeof( bufferRecord ) );
+            if( ok )
+                ok = savedBufferMatches( bufferRecord, graph->rb[j] );
+            if( ok )
+                ok = storeBufferBytes( graph->rb[j]->size, &dataBytes );
+            if( !ok )
+                break;
+
+            // the samples themselves have to fit in what's left of the file
+            if( offset > blobSize || dataBytes > blobSize - offset ) {
                 ok = false;
                 break;
             }
@@ -4481,7 +4744,14 @@ const int dFalling = -1;
 const int dRising = 1;
 const int dHolding = 0;
 
-#define DIRSTR( curDir ) ( ( curDir >= 1 ) ? "RISING" : ( curDir <= -1 ) ? "FALLING" : "HOLDING" )
+const char *directionName( int direction ) {
+    if( direction >= 1 )
+        return "RISING";
+    if( direction <= -1 )
+        return "FALLING";
+
+    return "HOLDING";
+}
 
 // typedef float ( *logicEngine )( float curTemp, float oldTemp, float error, double deltaT );
 
@@ -4512,11 +4782,15 @@ void runEngine( logicEngine engine, char *engineName ) {
     static unsigned long nanSince = 0;
     if( !isfinite( curTemp ) ) {
         if( !hadNan ) {
-            rlog.printf( "%s %s: tower temp missing, duty 0 until it returns\n", tStr( now ), engineName );
+            rlog.printf( "%s %s: tower temp missing, coolers off until it returns\n", tStr( now ), engineName );
             nanSince = now;
         }
         hadNan = true;
-        curDutyPercent = 0;
+        // The static engine's duty is the user's setting, there's nothing to
+        // work it out from again. Zeroing it here left the coolers at 0 % for
+        // good. safetyCheck() keeps them off while the reading is missing.
+        if( curEngine != 4 )
+            curDutyPercent = 0;
         return;
     }
     if( hadNan ) {
@@ -4662,9 +4936,22 @@ float customEngine( float curTemp, float oldTemp, float e, double deltaT ) {
     /* ---------- anti-windup (conditional integration) ---------- */
     bool limitedHigh = out > limited;
     bool limitedLow = out < limited;
-    if( ( !limitedHigh && !limitedLow ) || ( limitedHigh && error < 0.0f ) || ( limitedLow && error > 0.0f ) ) {
+    bool updateIntegral = false;
+
+    // not at a limit
+    if( !limitedHigh && !limitedLow )
+        updateIntegral = true;
+
+    // held at the high limit: only take an error that brings the output down
+    if( limitedHigh && error < 0.0f )
+        updateIntegral = true;
+
+    // held at the low limit: only take an error that brings the output up
+    if( limitedLow && error > 0.0f )
+        updateIntegral = true;
+
+    if( updateIntegral )
         iTerm = iCand;
-    }
 
     if( pidLog )
         rlog.printf( "T:%.3f Tf:%.3f rate:%.5f pred:%.3f err:%.4f "
@@ -4721,7 +5008,7 @@ float directionEngine( float curTemp, float oldTemp, float error, double deltaT 
     // insert control logic here
     duty = error * kP; // just an example
 
-    Serial.printf( "rDuty: %f Dir: %d (%s) (%lu secs) ", duty, curDir, DIRSTR( curDir ), ( now - dirLastChanged ) / 1000 );
+    Serial.printf( "rDuty: %f Dir: %d (%s) (%lu secs) ", duty, curDir, directionName( curDir ), ( now - dirLastChanged ) / 1000 );
     return ( duty );
 }
 /************************/
@@ -5065,10 +5352,22 @@ float temperature_pid( float curTemp, float targetTemp, float kp, float ki, floa
     const float candidateOutput = kBias + kp * error + ki * candidateIntegral + kd * derivative;
 
     // Anti-windup: don't integrate farther into output saturation.
-    if( ( candidateOutput >= 0.0f && candidateOutput <= 100.0f ) || ( candidateOutput > 100.0f && error < 0.0f ) ||
-        ( candidateOutput < 0.0f && error > 0.0f ) ) {
+    bool updateIntegral = false;
+
+    // between 0 and 100 %
+    if( candidateOutput >= 0.0f && candidateOutput <= 100.0f )
+        updateIntegral = true;
+
+    // over 100 %: only take an error that brings the output down
+    if( candidateOutput > 100.0f && error < 0.0f )
+        updateIntegral = true;
+
+    // under 0 %: only take an error that brings the output up
+    if( candidateOutput < 0.0f && error > 0.0f )
+        updateIntegral = true;
+
+    if( updateIntegral )
         integral = candidateIntegral;
-    }
 
     output = kBias + kp * error + ki * integral + kd * derivative;
 
@@ -5250,16 +5549,40 @@ void safetyCheck() {
         const float temp = tempC[i];
         // Check the age here too, not only in remoteTempTask(): if that task
         // hangs, tempC[] keeps its last values and never goes NAN.
-        const uint32_t upd = tempUpdatedMs[i];
-        const bool tooOld = upd == 0 || millis() - upd > TEMP_STALE_MS;
-        if( tooOld && std::isfinite( temp ) )
-            snprintf( tempWhy[i], sizeof( tempWhy[i] ), "no update for %lu ms", upd ? (unsigned long)( millis() - upd ) : 0UL );
-        const bool noReading = tooOld || !std::isfinite( temp );
+        const uint32_t lastUpdateMs = tempUpdatedMs[i];
+        uint32_t ageMs = 0;
+        bool tooOld = false;
+
+        if( lastUpdateMs == 0 ) {
+            // this sensor has never had a reading
+            tooOld = true;
+        } else {
+            ageMs = millis() - lastUpdateMs;
+            if( ageMs > TEMP_STALE_MS )
+                tooOld = true;
+        }
+
+        bool noReading = false;
+        if( !std::isfinite( temp ) ) {
+            noReading = true;
+        } else if( tooOld ) {
+            noReading = true;
+            snprintf( tempWhy[i], sizeof( tempWhy[i] ), "no update for %lu ms", (unsigned long)ageMs );
+        }
+
         if( !noReading )
             allNan = false;
 
         // if too hot or too cold (frozen water block) turn off all the coolers
-        if( noReading || temp >= maxTemp || temp <= minTemp ) {
+        bool sensorFault = false;
+        if( noReading )
+            sensorFault = true;
+        if( temp >= maxTemp )
+            sensorFault = true;
+        if( temp <= minTemp )
+            sensorFault = true;
+
+        if( sensorFault ) {
             if( !fault )
                 len = snprintf( buf, sizeof( buf ), "Coolers off (%lus after a temperature fault, %lus after readings return):\n", timeoutLength / 1000,
                                 MISSING_HOLD_MS / 1000 );
@@ -5280,10 +5603,21 @@ void safetyCheck() {
 
             // Never shortens a hold that's already running (a temperature
             // fault's 60 s is kept if a reading then also goes missing).
-            const unsigned long until = now + ( noReading ? MISSING_HOLD_MS : timeoutLength );
+            unsigned long holdMs = timeoutLength;
+            if( noReading )
+                holdMs = MISSING_HOLD_MS;
+            const unsigned long until = now + holdMs;
+
             for( int c = 0; c < NUM_COOLERS; c++ ) {
-                if( !disableChannel[c] || (long)( until - disableUntil[c] ) > 0 )
+                if( !disableChannel[c] ) {
+                    // this cooler was on, start a new hold
                     disableUntil[c] = until;
+                } else {
+                    // already held, only ever make the hold longer
+                    const long extraMs = (long)( until - disableUntil[c] );
+                    if( extraMs > 0 )
+                        disableUntil[c] = until;
+                }
                 disableChannel[c] = true;
             }
         } // end error check
@@ -5293,7 +5627,14 @@ void safetyCheck() {
     // (no sensor fitted) is not a fault.
     {
         const float st = switcherTempC;
-        if( isfinite( st ) && millis() - switcherTempMs < 30000 && st >= SWITCHER_MAX_TEMP_C ) {
+        bool switcherTooHot = false;
+        if( isfinite( st ) ) {
+            const uint32_t ageMs = millis() - switcherTempMs;
+            if( ageMs < 30000 && st >= SWITCHER_MAX_TEMP_C )
+                switcherTooHot = true;
+        }
+
+        if( switcherTooHot ) {
             if( !fault )
                 len = snprintf( buf, sizeof( buf ), "Coolers off (%lus after a temperature fault, %lus after readings return):\n", timeoutLength / 1000,
                                 MISSING_HOLD_MS / 1000 );
@@ -5317,7 +5658,14 @@ void safetyCheck() {
     }
 
     // log every fault, at most every 30 s while it lasts
-    const bool logNow = fault && ( !lastLog || now - lastLog > 30000 );
+    bool logNow = false;
+    if( fault ) {
+        if( lastLog == 0 )
+            logNow = true; // first fault since boot
+        if( now - lastLog > 30000 )
+            logNow = true;
+    }
+
     if( logNow ) {
         rlog.printf( "%s", buf );
         lastLog = now;
@@ -5325,11 +5673,22 @@ void safetyCheck() {
 
     // Right after boot the readings haven't arrived yet, so every channel is
     // NAN. Keep the coolers off, but don't pop up a fault for it.
-    const bool bootNan = allNan && now < BOOT_NAN_POPUP_GRACE_MS;
+    bool bootNan = false;
+    if( allNan && now < BOOT_NAN_POPUP_GRACE_MS )
+        bootNan = true;
+
+    // the popup for missing readings shows once, after MISSING_POPUP_MS
+    bool showMissingPopup = missing;
+    if( missingPopupShown )
+        showMissingPopup = false;
+    if( bootNan )
+        showMissingPopup = false;
+    if( now - missingSince < MISSING_POPUP_MS )
+        showMissingPopup = false;
 
     if( tempFault && logNow ) {
         popUp( buf, false ); // can't be blocking or channel will not be turned off
-    } else if( missing && !missingPopupShown && !bootNan && now - missingSince >= MISSING_POPUP_MS ) {
+    } else if( showMissingPopup ) {
         snprintf( buf + strnlen( buf, sizeof( buf ) ), sizeof( buf ) - strnlen( buf, sizeof( buf ) ), "(no readings for %lus)\n",
                   ( now - missingSince ) / 1000 );
         rlog.printf( "%s", buf );
@@ -5338,8 +5697,12 @@ void safetyCheck() {
     }
 
     for( int i = 0; i < NUM_COOLERS; i++ ) {
+        if( !disableChannel[i] )
+            continue;
+
         // if the disable is old turn it off
-        if( disableChannel[i] && (long)( now - disableUntil[i] ) > 0 ) {
+        const long pastMs = (long)( now - disableUntil[i] );
+        if( pastMs > 0 ) {
             disableChannel[i] = false;
             disableUntil[i] = 0;
         }
@@ -5486,7 +5849,8 @@ void setup() {
     for( int i = 0; i < numChannels; i++ ) {
         // rlog.printf("Allocating ring buffer %d\n",i);
         // TFT_WIDTH
-        if( ( rbg[i] = rbufGraphInit( maxScale /* maxScale */, DATAPOINTS /* int dataPoints */ ) ) == NULL )
+        rbg[i] = rbufGraphInit( maxScale /* maxScale */, DATAPOINTS /* int dataPoints */ );
+        if( rbg[i] == NULL )
             rlog.println( "failed to allocate ring buffer" );
     }
 
@@ -5637,7 +6001,13 @@ void loop() {
     timer( "pollInputs", false );
 
     // regulator voltage under Duty, to two decimals
-    const float vNow = vregFresh() && isfinite( vregVout ) ? roundf( vregVout * 100.0f ) / 100.0f : 0.0f;
+    float vNow = 0.0f;
+    if( vregFresh() )
+        vNow = vregVout;
+    if( !isfinite( vNow ) )
+        vNow = 0.0f;
+    vNow = roundf( vNow * 100.0f ) / 100.0f;
+
     const bool voltsChanged = vNow != menuVolts;
     menuVolts = vNow;
 

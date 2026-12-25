@@ -168,7 +168,7 @@ The main controller needs these settings in the Arduino IDE's **Tools** menu. Th
 | Board | **ESP32S3 Dev Module** (esp32 core by Espressif, 3.3.x) |
 | Flash Size | **8MB (64Mb)**. The controller is an ESP32-S3 N8R2 (8 MB flash, 2 MB quad PSRAM). Never the 4MB default. |
 | PSRAM | **QSPI PSRAM**. The R2 modules have quad PSRAM. *OPI PSRAM* or *Disabled* won't run. |
-| Partition Scheme | Anything. The sketch's own [`partitions.csv`](arduino/peliter-ai-v12/partitions.csv) is always used, and it fills the 8 MB flash exactly. |
+| Partition Scheme | **Custom**. The sketch's own [`partitions.csv`](arduino/peliter-ai-v12/partitions.csv) is always used, and it fills the 8 MB flash exactly. It has two 1.5 MB app slots, which updates over Wi-Fi need. |
 | Everything else | Leave at the defaults. |
 
 The same settings are saved in [`sketch.yaml`](arduino/peliter-ai-v12/sketch.yaml), which `arduino-cli` uses when you compile from the command line:
@@ -178,6 +178,16 @@ arduino-cli compile --upload -p /dev/ttyUSB0 arduino/peliter-ai-v12
 ```
 
 Every sketch reads its Wi-Fi network from a `secrets.h` next to the sketch. Copy `secrets.h.example` to `secrets.h` and fill in `WIFI_SSID` and `WIFI_PASSWORD`. `secrets.h` is in `.gitignore`, so it is never committed.
+
+### Updates over Wi-Fi
+
+The controller, the [thermistor reader](https://github.com/swalker2600/thermistor-reader), the [fan controller](https://github.com/swalker2600/fan-controller-4ch), the [power meter](https://github.com/swalker2600/power-meter) and the [buck-switcher](https://github.com/swalker2600/buck-switcher) can be updated over Wi-Fi.
+
+1. Add `#define OTA_PASSWORD "your-update-password"` to `secrets.h`. Without that line, updates over Wi-Fi are off.
+2. Upload once over USB with the board settings above. Leave **Erase All Flash Before Sketch Upload** disabled to keep the settings and saved graphs.
+3. From then on, pick the `vortex-cooler` network port in the Arduino IDE and upload as usual. It asks for the password.
+
+The coolers turn off when an update starts and come back after the restart. If an update fails, the old firmware keeps running.
 
 ## Things I've learned along the way
 

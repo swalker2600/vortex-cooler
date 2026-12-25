@@ -179,7 +179,9 @@ static void testHold() {
 static void testDrive( const bool *on ) {
     bool any = false, changed = false;
     for( int i = 0; i < NUM_COOLERS; i++ ) {
-        any |= on[i];
+        if( on[i] )
+            any = true;
+
         if( disableChan[i] != !on[i] ) {
             disableChan[i] = !on[i];
             changed = true;
@@ -227,8 +229,20 @@ static bool testWait( uint32_t ms ) {
     return !testStopReq;
 }
 
-static float testAmps() { return powerUpdatedMs && millis() - powerUpdatedMs < POWER_STALE_MS ? (float)powerAmps : NAN; }
-static float testWatts() { return powerUpdatedMs && millis() - powerUpdatedMs < POWER_STALE_MS ? (float)powerWatts : NAN; }
+// the power meter's readings, NAN when they're old
+static float testAmps() {
+    if( !isFresh( powerUpdatedMs, POWER_STALE_MS ) )
+        return NAN;
+
+    return powerAmps;
+}
+
+static float testWatts() {
+    if( !isFresh( powerUpdatedMs, POWER_STALE_MS ) )
+        return NAN;
+
+    return powerWatts;
+}
 
 // ---------------------------------------------------------------- saved calibration
 
@@ -382,8 +396,13 @@ static void peltierResults( int rounds ) {
     for( int r = 0; r < rounds; r++ ) {
         for( int s = 1; s < PT_SLICES - 1; s += 2 ) {
             const PtSlice &p = ptS[r][s], &b0 = ptS[r][s - 1], &b1 = ptS[r][s + 1];
-            if( p.on < 0 || p.n == 0 || ( b0.n == 0 && b1.n == 0 ) )
-                continue;
+            if( p.on < 0 )
+                continue; // no cooler ran in this slice
+            if( p.n == 0 )
+                continue; // no samples
+            if( b0.n == 0 && b1.n == 0 )
+                continue; // nothing on either side to compare with
+
             int nb = 0;
             double bdc = 0, ba = 0, bw = 0;
             for( const PtSlice *b : { &b0, &b1 } )
@@ -443,7 +462,14 @@ static void peltierResults( int rounds ) {
         const double rel = mean[c] / avg * 100.0;
         if( isfinite( se[c] ) )
             worstSe = max( worstSe, se[c] / avg * 100.0 );
-        const uint16_t col = rel < 92 ? TEST_ORANGE : rel > 108 ? TEST_CYAN : WHITE;
+
+        // weak coolers orange, strong ones cyan
+        uint16_t col = WHITE;
+        if( rel < 92 )
+            col = TEST_ORANGE;
+        if( rel > 108 )
+            col = TEST_CYAN;
+
         testRow( 5 + c, col, "C%d %4.0f%% %4.2fA %4.2f", c + 1, rel, ma[c], mean[c] / mw[c] * 1000.0 );
         rlog.printf( "  C%d: %.0f%% (drop %.3f C +/- %.3f, %d rounds), %.2f A, %.1f W, %.2f mC/W\n", c + 1, rel, mean[c], se[c], n[c], ma[c], mw[c],
                      mean[c] / mw[c] * 1000.0 );
@@ -486,7 +512,17 @@ static void peltierTest() {
                 const float dc = calTempC[CH_COLD_IN] - calTempC[CH_COLD_OUT];
                 const float dh = calTempC[CH_HOT_OUT] - calTempC[CH_HOT_IN];
                 const float a = testAmps(), w = testWatts();
-                if( millis() - s0 >= PT_SETTLE_MS && isfinite( dc ) && isfinite( dh ) && isfinite( a ) && isfinite( w ) ) {
+
+                const uint32_t sliceMs = millis() - s0;
+                bool useSample = true;
+                if( sliceMs < PT_SETTLE_MS )
+                    useSample = false; // still settling
+                if( !isfinite( dc ) || !isfinite( dh ) )
+                    useSample = false;
+                if( !isfinite( a ) || !isfinite( w ) )
+                    useSample = false;
+
+                if( useSample ) {
                     p.dc += dc;
                     p.dh += dh;
                     p.a += a;
@@ -542,12 +578,17 @@ struct LkFit {
 
 static void leakTest() {
     // 1: pull down with the coolers the user had enabled (all, if none)
-    bool on[NUM_COOLERS], any = false;
-    for( int i = 0; i < NUM_COOLERS; i++ )
-        any |= ( on[i] = !testHeld.disable[i] );
-    if( !any )
+    bool on[NUM_COOLERS];
+    bool any = false;
+    for( int i = 0; i < NUM_COOLERS; i++ ) {
+        on[i] = !testHeld.disable[i];
+        if( on[i] )
+            any = true;
+    }
+    if( !any ) {
         for( int i = 0; i < NUM_COOLERS; i++ )
             on[i] = true;
+    }
     // the user's setpoint, but never within 0.5 C of the coolant's freezing point
     const float target = max( (float)setPointT, (float)setPointM + 0.5f );
     const float tStart = tempC[CH_TOWER];
@@ -587,8 +628,15 @@ static void leakTest() {
         const float room = roomTempC();
         for( int i = 0; i < numChannels; i++ ) {
             const int ref = LK_REF[i];
-            if( ref < 0 || !isfinite( room ) || !isfinite( calTempC[i] ) || !isfinite( calTempC[ref] ) )
+            if( ref < 0 )
+                continue; // this channel has no reference sensor
+            if( !isfinite( room ) )
                 continue;
+            if( !isfinite( calTempC[i] ) )
+                continue;
+            if( !isfinite( calTempC[ref] ) )
+                continue;
+
             const float kr = leakK[ref];
             const double water = ( calTempC[ref] - kr * room ) / ( 1.0 - kr );
             const double x = room - water, y = calTempC[i] - water;
@@ -644,7 +692,15 @@ static void leakTest() {
         const double b = ( a.sy - k * a.sx ) / a.n;
         const double dy = a.n * a.syy - a.sy * a.sy;
         const double r2 = dy > 0 ? ( a.n * a.sxy - a.sx * a.sy ) * ( a.n * a.sxy - a.sx * a.sy ) / ( den * dy ) : 0;
-        const bool ok = k >= 0 && k <= 0.3 && r2 >= 0.8;
+
+        // only use a believable factor from a good fit. Written so that a NAN
+        // fails the checks too.
+        bool ok = false;
+        if( k >= 0 && k <= 0.3 ) {
+            if( r2 >= 0.8 )
+                ok = true;
+        }
+
         rlog.printf( "  %s: k %.4f (was %.4f), offset %+.3f C, r2 %.3f, %d samples, %.1f C range%s\n", channelName( i ), k, leakK[i], b, r2, (int)a.n,
                      a.xmax - a.xmin, ok ? "" : " - not applied" );
         if( ok ) {
@@ -688,7 +744,12 @@ static float ntcSlope( const float *ring, int head, int count ) {
         n++;
     }
     const double den = n * sxx - sx * sx;
-    return n >= 6 && den > 0 ? (float)( ( n * sxy - sx * sy ) / den ) : NAN;
+    if( n < 6 )
+        return NAN; // not enough samples
+    if( den <= 0 )
+        return NAN;
+
+    return (float)( ( n * sxy - sx * sy ) / den );
 }
 
 static void ntcTest() {
@@ -720,8 +781,19 @@ static void ntcTest() {
         testRow( 5, WHITE, "CT%6.2f HT%6.2f", (float)rawTempC[CH_TOWER], (float)rawTempC[CH_HOT_TANK] );
         testRow( 7, GREY, "NTC measure: skip" );
         testRow( 8, GREY, "the wait" );
-        testSetProgress( count / (float)NTC_WINDOW * ( worstCh >= 0 && fabsf( worst ) < NTC_STEADY_C_PER_MIN ? 1.0f : 0.9f ) );
-        if( count == NTC_WINDOW && worstCh >= 0 && fabsf( worst ) < NTC_STEADY_C_PER_MIN )
+
+        // steady when even the fastest changing sensor is slow enough
+        bool steady = false;
+        if( worstCh >= 0 && fabsf( worst ) < NTC_STEADY_C_PER_MIN )
+            steady = true;
+
+        // the bar stops at 90 % until the sensors are steady
+        float progress = count / (float)NTC_WINDOW;
+        if( !steady )
+            progress *= 0.9f;
+        testSetProgress( progress );
+
+        if( steady && count == NTC_WINDOW )
             break;
         if( el > NTC_SETTLE_MAX_MS ) {
             testRow( 4, TEST_ORANGE, "not settled in %s", testDur( NTC_SETTLE_MAX_MS ) );
@@ -859,8 +931,13 @@ static void testTask( void *param ) {
         ntcTest();
     testRelease();
     testSetProgress( testStopReq ? -1 : 1 );
-    testRow( 1, testStopReq ? TEST_ORANGE : GREEN, testStopReq ? "stopped" : "done" );
-    rlog.printf( "%s %s\n", TEST_TITLE[kind], testStopReq ? "stopped" : "done" );
+    if( testStopReq ) {
+        testRow( 1, TEST_ORANGE, "stopped" );
+        rlog.printf( "%s stopped\n", TEST_TITLE[kind] );
+    } else {
+        testRow( 1, GREEN, "done" );
+        rlog.printf( "%s done\n", TEST_TITLE[kind] );
+    }
     testRunning = false;
     // a stopped test goes back to the graphs after a moment; a finished one
     // keeps its results on screen until "Hide test"
@@ -1008,7 +1085,10 @@ static void adjDraw() {
     testRow( 4, WHITE, "cal    %+7.2fC", isfinite( raw ) ? cal - raw : adjOffset[adjCh] );
     testRow( 5, GREY, "raw    %7.2fC", raw );
     testRow( 6, GREY, "R25  x %7.4f", expf( adjLnF[adjCh] ) );
-    testRow( 7, adjLnF[adjCh] != adjSavedLnF[adjCh] ? TEST_CYAN : GREY, "%s", adjLnF[adjCh] != adjSavedLnF[adjCh] ? "changed" : "" );
+    if( adjLnF[adjCh] != adjSavedLnF[adjCh] )
+        testRow( 7, TEST_CYAN, "changed" );
+    else
+        testRow( 7, GREY, "" );
     testRow( 8, GREY, "knob adj  back/next" );
     testRow( 9, GREY, "click save, hold bk" );
     adjLastDrawMs = millis();
