@@ -256,10 +256,13 @@ static int16_t lkFanHeld[NUM_FANS];
 static volatile bool lkFansHeld = false;
 
 static bool fanSet( int fan, int duty ) {
+    // begin() with our own WiFiClient: without one, HTTPClient brings in TLS
+    // for https, about 90 KB of flash
+    WiFiClient client;
     HTTPClient http;
     http.setConnectTimeout( 2000 );
     http.setTimeout( 2000 );
-    if( !http.begin( String( "http://" ) + FAN_HOST + "/set" ) )
+    if( !http.begin( client, String( "http://" ) + FAN_HOST + "/set" ) )
         return false;
     http.addHeader( "Content-Type", "application/x-www-form-urlencoded" );
     const int code = http.POST( "fan=" + String( fan ) + "&duty=" + String( duty ) );
